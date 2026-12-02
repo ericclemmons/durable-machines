@@ -66,3 +66,5 @@ export function graphCoverage(definition: unknown): CoverageProblem[] {
 
 export const formatCoverage = (machineId: string, problems: CoverageProblem[]) =>
   problems.map((p) => `${machineId} · ${p.state} · ${p.transition}: ${p.reason}`).join("\n");
+
+export { conditionsOf } from "./graph-conditions.ts";
