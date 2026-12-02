@@ -21,7 +21,10 @@ const roundedPath = (points: ChartEdge["points"]) => {
   return `${d} L ${last.x} ${last.y}`;
 };
 
-const finalFill = (key: string) => (key === "succeeded" || key === "completed" ? "fill-emerald-500" : key === "failed" || key === "rejected" ? "fill-red-500" : "fill-neutral-600");
+const conditionTitle = (condition: string) => (condition === "else" ? "else" : `if (${condition})`);
+
+const finalFill = (key: string) =>
+  key === "succeeded" || key === "completed" ? "fill-emerald-500" : key === "failed" || key === "rejected" ? "fill-red-500" : "fill-neutral-600";
 
 export type ChartSvgProps = {
   chart: Chart;
@@ -47,6 +50,8 @@ export type ChartSvgProps = {
   className?: string;
   /** Show only this region of the chart (zoom and pan). Implies `fill`. */
   view?: Box;
+  /** Whether a framed machine draws its states; shut, only its box shows. */
+  openFrame?: (part: string) => boolean;
 };
 
 export type Box = { x: number; y: number; width: number; height: number };
@@ -67,6 +72,7 @@ export function ChartSvg({
   onNodeClick,
   className = "",
   view,
+  openFrame = () => true,
 }: ChartSvgProps) {
   if (view) fill = true;
   const click = (n: ChartNode) =>
@@ -94,8 +100,259 @@ export function ChartSvg({
       />
     );
   const marker = useId().replace(/:/g, "");
-  const containers = chart.nodes.filter((n) => n.kind === "compound" || n.kind === "machine");
-  const leaves = chart.nodes.filter((n) => n.kind !== "compound" && n.kind !== "machine");
+  // A chart's own nodes and edges; a framed machine's are drawn by its frame instead.
+  const draw = (c: Chart) => {
+    const nodes = c.nodes.filter((n) => !n.frame);
+    const containers = nodes.filter((n) => n.kind === "compound" || n.kind === "machine");
+    const leaves = nodes.filter((n) => n.kind !== "compound" && n.kind !== "machine");
+    return (
+      <>
+        {containers.map((n) => {
+          const on = active.has(n.id);
+          if (n.kind === "machine") {
+            return (
+              <g key={n.id} {...click(n)}>
+                {/* The top of a stack: the cards behind it. */}
+                {[2, 1].slice(0, n.lod?.stacked ?? 0).map((i) => (
+                  <rect
+                    key={i}
+                    x={n.x + i * 6}
+                    y={n.y + i * 6}
+                    width={n.width}
+                    height={n.height}
+                    rx={16}
+                    className="fill-kumo-base stroke-sky-500/30"
+                    strokeWidth={1.5}
+                  />
+                ))}
+                {ring(n)}
+                <rect x={n.x} y={n.y} width={n.width} height={n.height} rx={16} className="fill-kumo-base stroke-sky-500/40" strokeWidth={1.5} />
+                <g className="transition-opacity duration-300" opacity={n.lod?.open === false ? 0 : 1}>
+                  {n.key.includes("/") ? (
+                    <foreignObject x={n.x + 12} y={n.y + 6} width={Math.max(40, n.width - 24)} height={20}>
+                      <ObjectLabel address={n.key} spread className="text-[14px] leading-5 font-semibold text-kumo-strong" />
+                    </foreignObject>
+                  ) : (
+                    <text x={n.x + 14} y={n.y + 20} className="fill-neutral-900 text-[14px] font-semibold">
+                      {n.key}
+                    </text>
+                  )}
+                  <text x={n.x + 14} y={n.y + 36} className="fill-neutral-500 text-[11px]">
+                    {n.subtitle}
+                  </text>
+                </g>
+              </g>
+            );
+          }
+          return (
+            <g key={n.id} {...click(n)}>
+              {ring(n)}
+              <rect
+                x={n.x}
+                y={n.y}
+                width={n.width}
+                height={n.height}
+                rx={12}
+                className={`state-fill ${on ? "state-on fill-orange-500/5 stroke-orange-500/70" : "fill-kumo-elevated stroke-neutral-300"}`}
+                strokeWidth={1.5}
+                strokeDasharray={n.region ? "6 4" : undefined}
+              >
+                {n.description && <title>{n.description}</title>}
+              </rect>
+              <text x={n.x + 12} y={n.y + 19} className={`state-fill text-[12px] font-semibold ${on ? "state-on fill-orange-700" : "fill-neutral-700"}`}>
+                {n.region ? "∥ " : n.initial ? "● " : ""}
+                {n.key}
+              </text>
+              {n.invoke && (
+                <text x={n.x + 12} y={n.y + 33} className="fill-sky-600 font-mono text-[10px]">
+                  invoke {n.invoke}
+                </text>
+              )}
+            </g>
+          );
+        })}
+
+        {c.edges
+          .filter((e) => !e.frame)
+          .map((e) => {
+            // A choice's branches have no event: "" asks whether the choice just took this one.
+            const lit = (e.labels.length ? e.labels : [""]).some((t) => hot(e, t));
+            const states = lit ? [] : e.labels.map((t) => pending(e, t));
+            const waiting = states.includes("moving") ? "moving" : states.includes("waiting") ? "waiting" : false;
+            const stroke = lit
+              ? "stroke-orange-600 edge-hot"
+              : waiting === "moving"
+                ? "stroke-sky-700 edge-flow"
+                : waiting === "waiting"
+                  ? "stroke-sky-700"
+                  : e.wire
+                    ? "stroke-sky-500/60"
+                    : "stroke-neutral-400";
+            return (
+              <g key={`${e.id}-${lit ? pulse : 0}`}>
+                <path
+                  d={roundedPath(e.points)}
+                  fill="none"
+                  strokeWidth={lit || waiting ? 2.4 : e.wire ? 1.8 : 1.2}
+                  strokeDasharray={waiting ? "7 5" : e.guarded ? "5 4" : undefined}
+                  className={stroke}
+                  markerEnd={`url(#${marker}-${lit ? "hot" : e.wire ? "wire" : "a"})`}
+                />
+                {e.labelBoxes.map((box) => {
+                  // A choice's branch: only the condition that picks it.
+                  if (box.condition && !box.text)
+                    return (
+                      <g key="if">
+                        <title>{conditionTitle(box.condition)}</title>
+                        <rect
+                          x={box.x}
+                          y={box.y}
+                          width={box.width}
+                          height={box.height}
+                          rx={4}
+                          strokeWidth={hot(e, "") ? 1.5 : 1}
+                          strokeDasharray="3 2"
+                          className={hot(e, "") ? "fill-orange-50 stroke-orange-500" : "fill-kumo-base stroke-violet-400"}
+                        />
+                        <text x={box.x + box.width / 2} y={box.y + 11.5} textAnchor="middle" className="fill-violet-700 font-mono text-[10px]">
+                          {box.conditionText}
+                        </text>
+                      </g>
+                    );
+                  const on = hot(e, box.text);
+                  const queued = on ? false : pending(e, box.text);
+                  return (
+                    <g key={box.text}>
+                      <rect
+                        x={box.x}
+                        y={box.y}
+                        width={box.width}
+                        height={box.height}
+                        rx={4}
+                        strokeWidth={queued === "waiting" ? 1.5 : 0}
+                        strokeDasharray={queued === "waiting" ? "3 2" : undefined}
+                        className={
+                          on
+                            ? "fill-orange-500"
+                            : queued === "moving"
+                              ? "node-glow fill-sky-600"
+                              : queued === "waiting"
+                                ? "fill-sky-100 stroke-sky-700"
+                                : e.wire
+                                  ? "fill-sky-50"
+                                  : "fill-kumo-recessed"
+                        }
+                      />
+                      <text
+                        x={box.x + box.width / 2}
+                        y={box.y + 11.5}
+                        textAnchor="middle"
+                        className={`font-mono text-[10px] ${on || queued === "moving" ? "fill-kumo-base font-semibold" : queued === "waiting" ? "fill-sky-800 font-semibold" : e.wire ? "fill-sky-700" : "fill-neutral-700"}`}
+                      >
+                        {box.text}
+                      </text>
+                      {/* The condition that guards this event, on a second line, so layouts stay narrow. */}
+                      {box.conditionText && (
+                        <text
+                          x={box.x + box.width / 2}
+                          y={box.y + 24.5}
+                          textAnchor="middle"
+                          className={`font-mono text-[10px] ${on || queued === "moving" ? "fill-kumo-base" : "fill-violet-700"}`}
+                        >
+                          {box.conditionText}
+                        </text>
+                      )}
+                      {box.condition && <title>{conditionTitle(box.condition)}</title>}
+                    </g>
+                  );
+                })}
+              </g>
+            );
+          })}
+
+        {leaves.map((n) => {
+          const on = active.has(n.id);
+          const final = n.kind === "final";
+          if (n.kind === "external") {
+            return (
+              <g key={n.id} {...click(n)}>
+                {ring(n)}
+                <rect x={n.x} y={n.y} width={n.width} height={n.height} rx={12} className="fill-kumo-elevated stroke-sky-500/50" strokeWidth={1.5} />
+                <foreignObject x={n.x + 4} y={n.y + 9} width={n.width - 8} height={18}>
+                  <div className="flex justify-center text-[13px] leading-[18px] font-semibold text-kumo-strong">
+                    <ObjectLabel address={n.key} />
+                  </div>
+                </foreignObject>
+                <text x={n.x + n.width / 2} y={n.y + 38} textAnchor="middle" className="fill-sky-600/80 font-mono text-[10px]">
+                  {n.subtitle}
+                </text>
+              </g>
+            );
+          }
+          const fill = on ? (final && done(n.id) ? finalFill(n.key) : "fill-orange-500") : "fill-kumo-elevated";
+          return (
+            <g key={n.id} {...click(n)}>
+              {ring(n)}
+              {on && (
+                <g className="state-enter" style={{ transformOrigin: `${n.x + n.width / 2}px ${n.y + n.height / 2}px` }}>
+                  <rect
+                    x={n.x - 3}
+                    y={n.y - 3}
+                    width={n.width + 6}
+                    height={n.height + 6}
+                    rx={n.kind === "choice" ? 6 : 13}
+                    className="node-glow fill-orange-500/20"
+                  />
+                </g>
+              )}
+              <rect
+                x={n.x}
+                y={n.y}
+                width={n.width}
+                height={n.height}
+                rx={n.kind === "choice" ? 4 : 10}
+                className={`state-fill ${on ? "state-on" : ""} ${fill} ${n.kind === "any" ? "stroke-neutral-500" : on ? "stroke-orange-700" : "stroke-neutral-400"}`}
+                strokeWidth={final ? 3 : 1.5}
+                strokeDasharray={n.kind === "any" ? "4 3" : undefined}
+              >
+                {n.description && <title>{n.description}</title>}
+              </rect>
+              {final && (
+                <rect
+                  x={n.x + 3}
+                  y={n.y + 3}
+                  width={n.width - 6}
+                  height={n.height - 6}
+                  rx={7}
+                  fill="none"
+                  className={on ? "stroke-neutral-50/40" : "stroke-neutral-300"}
+                />
+              )}
+              <text
+                x={n.x + n.width / 2}
+                y={n.y + 21}
+                textAnchor="middle"
+                className={`state-fill text-[12px] ${on ? "state-on fill-kumo-base font-semibold" : n.kind === "any" ? "fill-neutral-600 italic" : "fill-neutral-800"}`}
+              >
+                {n.kind === "choice" ? "◇ " : n.initial ? "● " : ""}
+                {n.key}
+              </text>
+              {(n.invoke || n.timeout) && (
+                <text
+                  x={n.x + n.width / 2}
+                  y={n.y + 34}
+                  textAnchor="middle"
+                  className={`state-fill font-mono text-[10px] ${on ? "state-on fill-kumo-elevated" : n.invoke ? "fill-sky-600" : "fill-amber-600"}`}
+                >
+                  {n.invoke ? `invoke ${n.invoke}` : `timeout ${n.timeout}`}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </>
+    );
+  };
 
   return (
     <svg
@@ -118,198 +375,55 @@ export function ChartSvg({
         ))}
       </defs>
 
-      {containers.map((n) => {
-        const on = active.has(n.id);
-        if (n.kind === "machine") {
-          return (
-            <g key={n.id} {...click(n)}>
-              {ring(n)}
-              <rect x={n.x} y={n.y} width={n.width} height={n.height} rx={16} className="fill-kumo-base stroke-sky-500/40" strokeWidth={1.5} />
-              {n.key.includes("/") ? (
-                <foreignObject x={n.x + 12} y={n.y + 6} width={Math.max(40, n.width - 24)} height={20}>
-                  <ObjectLabel address={n.key} spread className="text-[14px] leading-5 font-semibold text-kumo-strong" />
-                </foreignObject>
-              ) : (
-                <text x={n.x + 14} y={n.y + 20} className="fill-neutral-900 text-[14px] font-semibold">
-                  {n.key}
-                </text>
-              )}
-              <text x={n.x + 14} y={n.y + 36} className="fill-neutral-500 text-[11px]">
-                {n.subtitle}
-              </text>
-            </g>
-          );
-        }
+      {draw(chart)}
+      {/* Shut and open fade into each other, so detail appears instead of swapping in. */}
+      {(chart.frames ?? []).map((f) => {
+        const open = openFrame(f.part);
         return (
-          <g key={n.id} {...click(n)}>
-            {ring(n)}
+          <g
+            key={f.part}
+            transform={`translate(${f.x} ${f.y}) scale(${f.k})`}
+            opacity={open ? 1 : 0}
+            pointerEvents={open ? undefined : "none"}
+            className="transition-opacity duration-300"
+          >
+            {draw(f.chart)}
+          </g>
+        );
+      })}
+      {chart.nodes.flatMap((n) => {
+        if (!n.lod) return [];
+        // Shut: the same box, with only what it is and its state, sized to read zoomed out.
+        // A part with nested parts covers only its own machine, so they stay in view.
+        const height = n.ownHeight ?? n.height;
+        const size = Math.round(Math.max(16, Math.min(56, n.width / 14, height / 5)));
+        return [
+          <g
+            key={`shut:${n.id}`}
+            {...click(n)}
+            opacity={n.lod.open ? 0 : 1}
+            pointerEvents={n.lod.open ? "none" : undefined}
+            className="transition-opacity duration-300"
+          >
+            <title>Click to see its states</title>
             <rect
               x={n.x}
               y={n.y}
               width={n.width}
-              height={n.height}
-              rx={12}
-              className={`state-fill ${on ? "state-on fill-orange-500/5 stroke-orange-500/70" : "fill-kumo-elevated stroke-neutral-300"}`}
-              strokeWidth={1.5}
-              strokeDasharray={n.region ? "6 4" : undefined}
-            >
-              {n.description && <title>{n.description}</title>}
-            </rect>
-            <text x={n.x + 12} y={n.y + 19} className={`state-fill text-[12px] font-semibold ${on ? "state-on fill-orange-700" : "fill-neutral-700"}`}>
-              {n.region ? "∥ " : n.initial ? "● " : ""}
-              {n.key}
-            </text>
-            {n.invoke && (
-              <text x={n.x + 12} y={n.y + 33} className="fill-sky-600 font-mono text-[10px]">
-                invoke {n.invoke}
-              </text>
-            )}
-          </g>
-        );
-      })}
-
-      {chart.edges.map((e) => {
-        const lit = e.labels.some((t) => hot(e, t));
-        const states = lit ? [] : e.labels.map((t) => pending(e, t));
-        const waiting = states.includes("moving") ? "moving" : states.includes("waiting") ? "waiting" : false;
-        const stroke = lit
-          ? "stroke-orange-600 edge-hot"
-          : waiting === "moving"
-            ? "stroke-sky-700 edge-flow"
-            : waiting === "waiting"
-              ? "stroke-sky-700"
-              : e.wire
-                ? "stroke-sky-500/60"
-                : "stroke-neutral-400";
-        return (
-          <g key={`${e.id}-${lit ? pulse : 0}`}>
-            <path
-              d={roundedPath(e.points)}
-              fill="none"
-              strokeWidth={lit || waiting ? 2.4 : e.wire ? 1.8 : 1.2}
-              strokeDasharray={waiting ? "7 5" : e.guarded ? "5 4" : undefined}
-              className={stroke}
-              markerEnd={`url(#${marker}-${lit ? "hot" : e.wire ? "wire" : "a"})`}
+              height={height}
+              rx={16}
+              className={`fill-kumo-base ${n.lod.lit ? "stroke-orange-500" : "stroke-sky-500/40"}`}
+              strokeWidth={n.lod.lit ? 4 : 1.5}
             />
-            {e.labelBoxes.map((box) => {
-              const on = hot(e, box.text);
-              const queued = on ? false : pending(e, box.text);
-              return (
-                <g key={box.text}>
-                  <rect
-                    x={box.x}
-                    y={box.y}
-                    width={box.width}
-                    height={box.height}
-                    rx={4}
-                    strokeWidth={queued === "waiting" ? 1.5 : 0}
-                    strokeDasharray={queued === "waiting" ? "3 2" : undefined}
-                    className={
-                      on
-                        ? "fill-orange-500"
-                        : queued === "moving"
-                          ? "node-glow fill-sky-600"
-                          : queued === "waiting"
-                            ? "fill-sky-100 stroke-sky-700"
-                            : e.wire
-                              ? "fill-sky-50"
-                              : "fill-kumo-recessed"
-                    }
-                  />
-                  <text
-                    x={box.x + box.width / 2}
-                    y={box.y + 11.5}
-                    textAnchor="middle"
-                    className={`font-mono text-[10px] ${on || queued === "moving" ? "fill-kumo-base font-semibold" : queued === "waiting" ? "fill-sky-800 font-semibold" : e.wire ? "fill-sky-700" : "fill-neutral-700"}`}
-                  >
-                    {box.text}
-                  </text>
-                </g>
-              );
-            })}
-          </g>
-        );
-      })}
-
-      {leaves.map((n) => {
-        const on = active.has(n.id);
-        const final = n.kind === "final";
-        if (n.kind === "external") {
-          return (
-            <g key={n.id} {...click(n)}>
-              {ring(n)}
-              <rect x={n.x} y={n.y} width={n.width} height={n.height} rx={12} className="fill-kumo-elevated stroke-sky-500/50" strokeWidth={1.5} />
-              <foreignObject x={n.x + 4} y={n.y + 9} width={n.width - 8} height={18}>
-                <div className="flex justify-center text-[13px] leading-[18px] font-semibold text-kumo-strong">
-                  <ObjectLabel address={n.key} />
-                </div>
-              </foreignObject>
-              <text x={n.x + n.width / 2} y={n.y + 38} textAnchor="middle" className="fill-sky-600/80 font-mono text-[10px]">
-                {n.subtitle}
-              </text>
-            </g>
-          );
-        }
-        const fill = on ? (final && done(n.id) ? finalFill(n.key) : "fill-orange-500") : "fill-kumo-elevated";
-        return (
-          <g key={n.id} {...click(n)}>
-            {ring(n)}
-            {on && (
-              <g className="state-enter" style={{ transformOrigin: `${n.x + n.width / 2}px ${n.y + n.height / 2}px` }}>
-                <rect
-                  x={n.x - 3}
-                  y={n.y - 3}
-                  width={n.width + 6}
-                  height={n.height + 6}
-                  rx={n.kind === "choice" ? 6 : 13}
-                  className="node-glow fill-orange-500/20"
-                />
-              </g>
-            )}
-            <rect
-              x={n.x}
-              y={n.y}
-              width={n.width}
-              height={n.height}
-              rx={n.kind === "choice" ? 4 : 10}
-              className={`state-fill ${on ? "state-on" : ""} ${fill} ${n.kind === "any" ? "stroke-neutral-500" : on ? "stroke-orange-700" : "stroke-neutral-400"}`}
-              strokeWidth={final ? 3 : 1.5}
-              strokeDasharray={n.kind === "any" ? "4 3" : undefined}
-            >
-              {n.description && <title>{n.description}</title>}
-            </rect>
-            {final && (
-              <rect
-                x={n.x + 3}
-                y={n.y + 3}
-                width={n.width - 6}
-                height={n.height - 6}
-                rx={7}
-                fill="none"
-                className={on ? "stroke-neutral-50/40" : "stroke-neutral-300"}
-              />
-            )}
-            <text
-              x={n.x + n.width / 2}
-              y={n.y + 21}
-              textAnchor="middle"
-              className={`state-fill text-[12px] ${on ? "state-on fill-kumo-base font-semibold" : n.kind === "any" ? "fill-neutral-600 italic" : "fill-neutral-800"}`}
-            >
-              {n.kind === "choice" ? "◇ " : n.initial ? "● " : ""}
-              {n.key}
-            </text>
-            {(n.invoke || n.timeout) && (
-              <text
-                x={n.x + n.width / 2}
-                y={n.y + 34}
-                textAnchor="middle"
-                className={`state-fill font-mono text-[10px] ${on ? "state-on fill-kumo-elevated" : n.invoke ? "fill-sky-600" : "fill-amber-600"}`}
-              >
-                {n.invoke ? `invoke ${n.invoke}` : `timeout ${n.timeout}`}
-              </text>
-            )}
-          </g>
-        );
+            <foreignObject x={n.x} y={n.y} width={n.width} height={height}>
+              <div className="flex h-full flex-col items-center justify-center gap-[0.4em] text-center" style={{ fontSize: size }}>
+                <ObjectLabel address={n.lod.address} className="gap-[0.3em]! font-semibold text-kumo-strong" />
+                {n.lod.state && <span className="rounded-[0.3em] bg-orange-500/10 px-[0.4em] font-mono text-[0.75em] text-orange-700">{n.lod.state}</span>}
+                {n.lod.more ? <span className="text-[0.5em] text-kumo-subtle">{n.lod.moreText ?? `+${n.lod.more} more`}</span> : null}
+              </div>
+            </foreignObject>
+          </g>,
+        ];
       })}
     </svg>
   );
@@ -393,7 +507,11 @@ function StateInspector({
                   <span className="text-kumo-default">{l}</span>{" "}
                   <span className="text-kumo-subtle">
                     → {name(e.target)}
-                    {e.guarded ? " (conditional)" : ""}
+                    {e.conditions.length
+                      ? ` (${e.conditions.map((c) => (c === "else" ? "else" : `if ${c}`)).join(" or ")})`
+                      : e.guarded
+                        ? " (conditional)"
+                        : ""}
                   </span>
                 </li>
               )),

@@ -11,37 +11,34 @@ import { JsonDiff, ObjectLabel } from "./ui";
 /** The part a diagram node id belongs to: "part:account" and "account/active" are both "account". */
 export const partOfNode = (id: string) => (id.startsWith("part:") ? id.slice(5) : id.slice(0, id.indexOf("/")));
 
-type MapProps = Omit<ComponentProps<typeof SystemMap>, "point" | "zoomTo" | "onSelect" | "onBackground">;
+type MapProps = Omit<ComponentProps<typeof SystemMap>, "point" | "zoomTo" | "open" | "onSelect" | "onBackground">;
 
 /**
  * The system map, as of the event you clicked or live, with what it shows in a
- * badge and a dock below it. The canvas frames the clicked event (at the start,
- * the first one, so stepping to it animates in place), else the node you clicked,
- * else the whole system: it refits as machines appear.
+ * badge and a dock below it. The canvas frames the clicked event, else the node you
+ * clicked, else the whole system: it refits as machines appear. The machine drawn open
+ * is the one you clicked, else the one the event changed; messages between objects and
+ * the live view keep every machine shut until you zoom in.
  */
 export function Canvas({ dock, ...map }: MapProps & { dock?: ReactNode }) {
   const views = new Map(useAllViews());
   const inspected = useInspected();
   const pinned = usePinned();
   const selected = useSelectedNode();
-  const focus = inspected ? focusOf(views, inspected.next ?? inspected, map.partOf, map.actorPart) : selected ? [selected] : undefined;
-  const at = inspected && !inspected.next ? entryAt(views.get(inspected.owner), inspected) : undefined;
+  const eventFocus = inspected ? focusOf(views, inspected, map.partOf, map.actorPart, map.services) : undefined;
+  const focus = inspected ? eventFocus?.ids : selected ? [selected.startsWith("part:") ? `whole:${partOfNode(selected)}` : selected] : undefined;
+  const open = selected ? partOfNode(selected) : eventFocus?.open;
+  const at = inspected ? entryAt(views.get(inspected.owner), inspected) : undefined;
 
   return (
     <section className="flex h-screen min-h-0 min-w-0 flex-1 flex-col bg-kumo-base">
       <div className="relative min-h-0 flex-1">
-        <SystemMap {...map} point={inspected} zoomTo={focus} onSelect={setSelectedNode} onBackground={() => setSelectedNode(undefined)} />
+        <SystemMap {...map} point={inspected} zoomTo={focus} open={open} onSelect={setSelectedNode} onBackground={() => setSelectedNode(undefined)} />
         {inspected && (
           <div className="absolute right-3 top-3 z-10 flex items-center gap-2 rounded-lg bg-kumo-base/95 px-2 py-1 text-sm shadow-xs ring ring-kumo-line">
             <Badge variant="purple">As of {new Date(inspected.at).toLocaleTimeString([], { hour12: false })}</Badge>
-            {inspected.next ? (
-              <span>Before the first event</span>
-            ) : (
-              <>
-                <ObjectLabel address={inspected.owner} />
-                <code className="font-mono text-[0.9em] text-kumo-strong">{at && eventLabel(at.event, definitionOf(views.get(inspected.owner), at.actor))}</code>
-              </>
-            )}
+            <ObjectLabel address={inspected.owner} />
+            <code className="font-mono text-[0.9em] text-kumo-strong">{at && eventLabel(at.event, definitionOf(views.get(inspected.owner), at.actor))}</code>
             {pinned && (
               <Button variant="ghost" size="xs" onClick={() => setPinned(undefined)}>
                 Back to live
@@ -54,7 +51,9 @@ export function Canvas({ dock, ...map }: MapProps & { dock?: ReactNode }) {
             content={
               <span>
                 <span className="text-orange-300">Orange</span>: active state and the transition just taken. <span className="text-sky-300">Blue</span>:
-                messages between objects, animated while on their way, dashed and still while waiting. Click a state to zoom to it; scroll to zoom, drag to pan.
+                messages between objects, animated while on their way, dashed and still while waiting. <span className="text-violet-300">Violet</span>: the
+                condition that picks a transition. A machine shows its object and state until you look inside:
+                click it, click an event it handled, or zoom in. Scroll to zoom, drag to pan.
               </span>
             }
             render={<Button variant="secondary" shape="square" size="sm" icon={InfoIcon} aria-label="How to read the diagram" />}
@@ -155,7 +154,7 @@ export function useObjectState(owner: string, point: Point | undefined, extra?: 
   if (!view) return { value: undefined, json: {}, before: undefined, exact: true, missing: false };
   if (!existedAt(owner, view, point)) return { value: undefined, json: {}, before: undefined, exact: true, missing: true };
   const state = stateAt(owner, view, point);
-  const pointEntry = point?.owner === owner && !point.next ? entryAt(view, point) : undefined;
+  const pointEntry = point?.owner === owner ? entryAt(view, point) : undefined;
   const jsonOf = (snap: Snapshot, live: boolean) => ({
     value: snap.root.value,
     status: snap.root.status,

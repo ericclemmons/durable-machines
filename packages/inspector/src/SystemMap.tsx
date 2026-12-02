@@ -1,10 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { JournalEntry, MachineView } from "durable-machines/protocol";
-import { activeIds, definitionOf, eventLabel, layoutSystem, type Chart, type ChartEdge, type SystemPart, type SystemWire } from "./graph";
+import {
+  activeIds,
+  definitionOf,
+  eventLabel,
+  formatValue,
+  invokedBy,
+  invokeReplying,
+  layoutSystem,
+  type Chart,
+  type ChartEdge,
+  type ChartNode,
+  type SystemPart,
+  type SystemWire,
+} from "./graph";
 import { ChartSvg, type Box } from "./Statechart";
 import { useAllViews, useClock, useViewsVersion, type Point } from "./store";
 import { entryAt } from "./timeline";
-import { ZoomFrame } from "./ZoomFrame";
+import { OPEN_AT, ZoomFrame } from "./ZoomFrame";
 
 const HOT_MS = 2500;
 
@@ -14,6 +27,24 @@ export type PartOf = (address: string) => string | undefined;
 export type ActorPart = (owner: string, entry: JournalEntry) => string | undefined;
 /** One part's state at a point: its machine's value, and whether it reached a final state. */
 export type PartState = { part: string; value: unknown; done?: boolean };
+/**
+ * The parts an invoked actor stands for, by its `src`: `{ dispatchBuild: { part: "workflow", label: "create()" } }`.
+ * Its call and its reply light the wire from the invoking machine's part to `part` labelled `label`,
+ * and an event that makes or answers the call frames that wire.
+ */
+export type Services = Readonly<Record<string, { part: string; label: string }>>;
+/** What the map shows for an event: the ids to zoom to, and the machine drawn open, if any. */
+export type Focus = { ids: string[]; open?: string };
+
+/** The services a transition called (by entering a state that invokes one) and the one whose reply it is. */
+function servicesOf(entry: JournalEntry, definition: unknown, services: Services | undefined) {
+  if (!services || entry.kind !== "transition") return { called: [], replied: undefined };
+  const replying = invokeReplying(entry.event, definition);
+  return {
+    called: invokedBy(definition, entry.from, entry.to).flatMap((src) => services[src] ?? []),
+    replied: replying ? services[replying] : undefined,
+  };
+}
 
 /** Every hop the journals and outboxes show between two drawn parts, one wire per direction. */
 export function wiresFromJournals(views: ReadonlyMap<string, MachineView>, partOf: PartOf): SystemWire[] {
@@ -37,34 +68,42 @@ export function wiresFromJournals(views: ReadonlyMap<string, MachineView>, partO
   });
 }
 
-/** Ids with no descendant in the list: the active leaf states. */
-const leaves = (ids: string[]) => ids.filter((id) => !ids.some((o) => o.startsWith(`${id}.`)));
-
 /**
- * What the map zooms to for one event: the states its transition left and entered and its
- * label, with the wire it came in on and its sender; or the wire a message left on.
+ * What the map shows for one event. A message between objects: both machines whole, shut,
+ * and the wire between them. A transition: its machine open and whole, zoomed in no further
+ * than it fits, with the label of each wire it used: the one its event came in on, the
+ * service it called or heard back from, and the message it sent next.
  */
-export function focusOf(views: ReadonlyMap<string, MachineView>, at: Point, partOf: PartOf, actorPart?: ActorPart): string[] | undefined {
+export function focusOf(
+  views: ReadonlyMap<string, MachineView>,
+  at: Point,
+  partOf: PartOf,
+  actorPart?: ActorPart,
+  services?: Services,
+): Focus | undefined {
   const view = views.get(at.owner);
   const e = entryAt(view, at);
   if (!e) return undefined;
   const own = partOf(at.owner);
   if (e.kind === "sent") {
     const to = e.target && partOf(e.target);
-    return own && to ? [`wire:${own}→${to}`] : undefined;
+    return own && to && own !== to ? { ids: [`whole:${own}`, `whole:${to}`, `wire:${own}→${to}`] } : undefined;
   }
   const prefix = actorPart ? actorPart(at.owner, e) : own;
   if (!prefix) return undefined;
-  if (e.kind !== "transition") return [prefix];
-  const before = leaves(activeIds(e.from));
-  const after = leaves(activeIds(e.to));
-  const changed = [...after.filter((id) => !before.includes(id)), ...before.filter((id) => !after.includes(id))];
-  const from = partOf(e.source);
-  const sender = from && own && from !== own ? [`path:${from}→${own}|${e.event.type}`] : [];
-  return [...(changed.length ? changed : after).map((id) => `${prefix}/${id}`), `edge:${prefix}|${eventLabel(e.event, definitionOf(view, e.actor))}`, ...sender];
+  if (e.kind !== "transition") return { ids: [prefix] };
+  const { called, replied } = servicesOf(e, definitionOf(view, e.actor), services);
+  const sender = replied ? undefined : partOf(e.source);
+  const sent = view?.journal.find((x) => x.seq === at.seq + 1 && x.kind === "sent");
+  const receivers = [...called.map((c) => c.part), replied?.part, sent?.target && partOf(sent.target)];
+  const wires = [
+    ...(sender && sender !== prefix && sender !== own ? [`wire:${sender}→${prefix}`, `wire:${sender}→${own}`] : []),
+    ...receivers.flatMap((r) => (r && r !== prefix && r !== own ? [`wire:${prefix}→${r}`, `wire:${own}→${r}`] : [])),
+  ];
+  return { ids: [`whole:${prefix}`, ...new Set(wires)], open: prefix };
 }
 
-const pointKey = (point: Point | undefined) => (point ? `${point.owner}#${point.seq}${point.next ? "^" : ""}` : "live");
+const pointKey = (point: Point | undefined) => (point ? `${point.owner}#${point.seq}` : "live");
 
 const partKey = (p: SystemPart): string => `${p.id}${p.definition ? "" : "!"}${p.children?.length ? `(${p.children.map(partKey).join("+")})` : ""}`;
 
@@ -74,10 +113,15 @@ const partKey = (p: SystemPart): string => `${p.id}${p.definition ? "" : "!"}${p
  * objects. The app says what to draw (`parts`, `wires`) and how objects map to
  * parts; nothing here knows the domain.
  *
+ * Like a map, each machine keeps its shape, scaled into its box. Shut, a box shows its
+ * object's address and state, large; open, its states. `open` names the one machine drawn
+ * open (the one you clicked, or the one an event changed). Zoom in yourself and any machine
+ * opens once its states are big enough to read, the way a map shows roads zoomed in.
+ *
  * `point` draws the system as it was right after that journal entry, lighting
  * only what that entry did. The canvas moves to a new point first, then draws it.
  * `zoomTo` zooms to parts, states ("part/state"), wires ("wire:a→b"), labels
- * ("edge:part|event") or the wire a message came in on, with a small sender ("path:a→b|event").
+ * ("edge:part|event") or a whole machine, however far that zooms out ("whole:part").
  */
 export function SystemMap({
   parts,
@@ -91,6 +135,8 @@ export function SystemMap({
   emptyText = "No machine has run yet.",
   point: goalPoint,
   zoomTo,
+  open,
+  services,
   onSelect,
   onBackground,
 }: {
@@ -108,6 +154,10 @@ export function SystemMap({
   emptyText?: string;
   point?: Point;
   zoomTo?: string[];
+  /** The part drawn open, with its states. The rest are shut until you zoom in on them. */
+  open?: string;
+  /** The parts invoked actors stand for, by `src`. */
+  services?: Services;
   /** Clicked a state or a part: its node id. */
   onSelect?: (nodeId: string) => void;
   onBackground?: () => void;
@@ -158,7 +208,7 @@ export function SystemMap({
   if (!chart.nodes.length) return <div className="grid h-full min-h-60 place-items-center text-sm text-kumo-subtle">{emptyText}</div>;
 
   const inner = actorPart ?? ((owner: string) => partOf(owner));
-  const pointEntry = point && !point.next ? entryAt(views.get(point.owner), point) : undefined;
+  const pointEntry = point ? entryAt(views.get(point.owner), point) : undefined;
 
   const activeIn = (states: PartState[]) => {
     const ids = new Set<string>();
@@ -174,12 +224,19 @@ export function SystemMap({
   const recent = point ? (pointEntry ? [{ owner: point.owner, entry: pointEntry }] : []) : entries.filter((e) => now - e.entry.at < HOT_MS);
   const hotInner = new Set<string>();
   const hotWire = new Set<string>();
+  const litParts = new Set<string>();
   for (const { owner, entry } of recent) {
     const own = partOf(owner);
     if (!own) continue;
     if (entry.kind === "transition") {
       const machine = inner(owner, entry);
-      if (machine) hotInner.add(`${machine}|${eventLabel(entry.event, definitionOf(views.get(owner), entry.actor))}`);
+      const definition = definitionOf(views.get(owner), entry.actor);
+      if (machine) {
+        litParts.add(machine);
+        hotInner.add(`${machine}|${eventLabel(entry.event, definition)}`);
+        const { called, replied } = servicesOf(entry, definition, services);
+        for (const s of [...called, ...(replied ? [replied] : [])]) hotWire.add(`${machine}→${s.part}|${s.label}`).add(`${own}→${s.part}|${s.label}`);
+      }
       const from = partOf(entry.source);
       if (from && from !== own) hotWire.add(`${from}→${own}|${entry.event.type}`);
     }
@@ -209,20 +266,30 @@ export function SystemMap({
   }
   const partFor = (id: string) => (id.startsWith("part:") ? id.slice(5) : id.slice(0, id.indexOf("/")));
   const wireKey = (edge: ChartEdge, text: string) => `${partFor(edge.source)}→${partFor(edge.target)}|${text}`;
+  // A choice state is passed through within one event (ready.idle → scheduling → dispatching),
+  // so it's never active: light the event's edge into it and the branch it took.
+  const choices = new Set(chart.nodes.filter((n) => n.kind === "choice").map((n) => n.id));
+  const via = new Set(
+    chart.edges
+      .filter(
+        (e) =>
+          !e.wire &&
+          choices.has(e.target) &&
+          e.labels.some((t) => hotInner.has(`${partFor(e.source)}|${t}`)) &&
+          chart.edges.some((o) => o.source === e.target && active.has(o.target)),
+      )
+      .map((e) => e.target),
+  );
   const hot = (edge: ChartEdge, text: string) =>
-    edge.wire ? hotWire.has(wireKey(edge, text)) : hotInner.has(`${partFor(edge.source)}|${text}`) && active.has(edge.target);
+    edge.wire
+      ? hotWire.has(wireKey(edge, text))
+      : text
+        ? hotInner.has(`${partFor(edge.source)}|${text}`) && (active.has(edge.target) || via.has(edge.target))
+        : via.has(edge.source) && active.has(edge.target);
   const pending = (edge: ChartEdge, text: string) => (edge.wire && inFlight.get(wireKey(edge, text))) || false;
 
   const boxes = (zoomTo ?? []).flatMap((id): Box[] => {
-    if (id.startsWith("path:")) {
-      const [route = "", type = ""] = id.slice(5).split("|");
-      const [from, to] = route.split("→");
-      const along = chart.edges
-        .filter((e) => e.wire && partFor(e.source) === from && partFor(e.target) === to && e.labels.includes(type))
-        .flatMap((e) => e.points.map((p) => ({ x: p.x, y: p.y, width: 0, height: 0 })));
-      const sender = chart.nodes.filter((n) => n.id === `part:${from}` && n.kind === "external");
-      return [...along, ...sender];
-    }
+    if (id.startsWith("whole:")) return chart.nodes.filter((n) => n.id === `part:${id.slice(6)}`);
     if (id.startsWith("wire:")) {
       const [from, to] = id.slice(5).split("→");
       return chart.edges.filter((e) => e.wire && partFor(e.source) === from && partFor(e.target) === to).flatMap((e) => e.labelBoxes);
@@ -235,6 +302,39 @@ export function SystemMap({
     }
     return chart.nodes.filter((n) => n.id === (id.includes("/") ? id : `part:${id}`));
   });
+  const frameOf = new Map((chart.frames ?? []).map((f) => [f.part, f]));
+  const isOpen = (partId: string, scale: number, manual: boolean) => {
+    const f = frameOf.get(partId);
+    return !f || partId === open || (manual && f.k * scale >= OPEN_AT);
+  };
+  const partsById = new Map<string, SystemPart>();
+  const index = (list: SystemPart[]) => list.forEach((p) => (partsById.set(p.id, p), index(p.children ?? [])));
+  index(parts);
+  // At an event, a shut box says what that event did to it.
+  const stateText = (partId: string) => {
+    if (point && pointEntry?.kind === "transition" && inner(point.owner, pointEntry) === partId) {
+      const before = formatValue(pointEntry.from);
+      const after = formatValue(pointEntry.to);
+      if (before && before !== after) return `${before} → ${after}`;
+    }
+    const value = states.find((s) => s.part === partId)?.value;
+    if (value === undefined) return point ? "not created yet" : "";
+    return formatValue(value);
+  };
+  const drawnAt = (scale: number, manual: boolean): Chart => ({
+    ...chart,
+    nodes: chart.nodes.map((n): ChartNode => {
+      if (n.kind !== "machine" || !n.id.startsWith("part:")) return n;
+      const id = partFor(n.id);
+      const part = partsById.get(id);
+      if (!frameOf.has(id) || !part) return n;
+      const stack = part.stack?.count ? { more: part.stack.count, moreText: part.stack.text, stacked: Math.min(2, part.stack.count) } : {};
+      return { ...n, lod: { open: isOpen(id, scale, manual), address: part.address ?? part.title, state: stateText(id), lit: litParts.has(id), ...stack } };
+    }),
+  });
+  // Showing an open machine zooms in far enough to read its states, not further.
+  const inPart = (id: string) => (id.startsWith("whole:") ? id.slice(6) : id.includes("/") ? id.slice(0, id.indexOf("/")) : id);
+  const magnify = open && zoomTo?.some((id) => inPart(id) === open) ? 1 / (frameOf.get(open)?.k ?? 1) : 1;
   const target = boxes.length
     ? (() => {
         const x = Math.min(...boxes.map((b) => b.x));
@@ -247,14 +347,17 @@ export function SystemMap({
     <ZoomFrame
       chart={chart}
       target={target}
+      whole={zoomTo?.some((id) => id.startsWith("whole:")) ?? false}
+      magnify={magnify}
       focusKey={`${key}|${zoomTo?.join(",") ?? ""}`}
       settleKey={goalKey}
       onSettle={() => settle.current()}
       onBackground={onBackground}
     >
-      {(view) => (
+      {(view, scale, manual) => (
         <ChartSvg
-          chart={chart}
+          chart={drawnAt(scale, manual)}
+          openFrame={(part) => isOpen(part, scale, manual)}
           label="System statechart"
           active={active}
           done={(id) => done.has(partFor(id))}
