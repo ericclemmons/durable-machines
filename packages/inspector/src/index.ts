@@ -3,9 +3,12 @@ export { lineDiff, type DiffLine } from "./diff";
 export { EventPanel, type EventPanelProps, type Running } from "./EventPanel";
 export {
   activeIds,
+  choiceVia,
   definitionOf,
   eventLabel,
   formatValue,
+  invokedBy,
+  invokeReplying,
   isInternalEntry,
   layout,
   layoutSystem,
@@ -13,6 +16,7 @@ export {
   type Chart,
   type ChartEdge,
   type ChartNode,
+  type Frame,
   type SystemPart,
   type SystemWire,
 } from "./graph";
@@ -29,7 +33,6 @@ export {
   setSending,
   snapshotAfter,
   snapshotBefore,
-  startBefore,
   useAllViews,
   useClock,
   useClockConnection,
@@ -47,7 +50,7 @@ export {
   type Point,
   type Snapshot,
 } from "./store";
-export { focusOf, SystemMap, wiresFromJournals, type ActorPart, type PartOf, type PartState } from "./SystemMap";
+export { focusOf, SystemMap, wiresFromJournals, type ActorPart, type Focus, type PartOf, type PartState, type Services } from "./SystemMap";
 export { compareEntries, entryAt, existedAt, isAtOrBefore, stateAt } from "./timeline";
 export { highlightJson, JsonDiff, JsonView, Notice, ObjectLabel, objectLabelText, objectOf, objectPurpose, registerObjects, type NoticeValue, type ObjectKind } from "./ui";
-export { ZoomFrame } from "./ZoomFrame";
+export { OPEN_AT, ZoomFrame } from "./ZoomFrame";

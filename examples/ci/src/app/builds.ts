@@ -6,6 +6,9 @@ const selected = cell<Readonly<Record<string, string>>>({});
 export const selectBuild = (projectId: string, buildId: string) => selected.set({ ...selected.get(), [projectId]: buildId });
 export const useSelectedBuilds = selected.use;
 
+/** Each build is its own child actor of its Project, so its own box, inside the Project's: "free-web:build:free-web-3". */
+export const buildPart = (projectId: string, buildId: string) => `${projectId}:build:${buildId}`;
+
 /** A build's child actor id as its number: "free-web-3" → "#3". */
 export const buildLabel = (actor: string) => `build ${actor.replace(/^.*-(\d+)$/, "#$1")}`;
 

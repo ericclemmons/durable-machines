@@ -47,7 +47,7 @@ await env.Transfer.getByName("t-42").send({ type: "transfer.cleared" });
 | `durable-machines` | `DurableMachine`, Durable Object call helpers |
 | `durable-machines/protocol` | Types for the WebSocket protocol clients use |
 | `durable-machines/clock` | A debugger clock that holds messages until you step |
-| `durable-machines/graph` | Checks that a machine's diagram shows every transition |
+| `durable-machines/graph` | Checks that a machine's diagram shows every transition, and reads the conditions on each one |
 
 > Early work. The API will change. XState v6 is in beta, and this package tracks it.
 

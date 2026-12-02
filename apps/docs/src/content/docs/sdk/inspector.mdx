@@ -11,6 +11,18 @@ sidebar:
 
 The Inspector draws each machine from its definition (`machineToJSON`), lays it out with ELK, and lights up transitions as they happen. It shows every object your system reaches on one map, with outbox messages as wires between them.
 
+## Reading the map
+
+The map works like a street map: zoomed out you see places, zoomed in you see streets.
+
+- **Shut and open.** Each machine keeps its shape, scaled down to fit its object's box. Shut, the box shows only the object's address and its state, large enough to read zoomed out. At a past event it shows what the event did, such as `clearing → crediting`. Open, it shows its states and transitions. The two fade into each other.
+- **What opens a machine.** Click it, and the map fits it whole, zoomed in no further than its states need. Click an event it handled, and the map does the same and also frames the wires that event used: where it came from, the service it called or heard back from, and the message it sent next. Or zoom in yourself: a machine opens once its states are big enough to read. A message between two objects shows both of them shut, with the wire between them.
+- **Conditions.** XState v6 guards are plain `if`s and ternaries in transition functions. The map reads them from the code and writes them on the edges in violet, such as `if isIdle` or `else`. A guarded event's label has its condition on a second line; a choice state's branches show only their condition. Hover a label for the full text.
+- **Choice states.** A choice state is passed through within one event, so it's never active. The events list shows it between the states (`ready.idle → ◇ scheduling → dispatching`), and the map lights the edge into it and the branch it took.
+- **Invoked services.** Map an invoked actor's `src` to the part it calls (`services` on the map), and its call and reply light that wire.
+- **Stacks.** An app can draw one box per object in flight and stack settled ones behind a single box (`stack` on a part), which says how many are behind it.
+- **Initial states.** Each object's `xstate.init` is hidden from the events list until you show it.
+
 ## How it connects
 
 Each Durable Machine speaks one small protocol over a WebSocket:

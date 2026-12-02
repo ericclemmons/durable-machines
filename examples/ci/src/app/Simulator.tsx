@@ -39,13 +39,14 @@ function logResult(result: SimResult) {
 export function Simulator({
   projects,
   accounts,
-  accountId,
-  onAccount,
+  scope,
+  onScope,
 }: {
   projects: ProjectRecord[];
   accounts: Array<{ id: string; name: string }>;
-  accountId: string;
-  onAccount: (id: string) => void;
+  /** An account id, or "all". */
+  scope: string;
+  onScope: (scope: string) => void;
 }) {
   // You pick a repository, as on GitHub. Which Project it reaches is the system's job;
   // the Build settings follow this account's Project for that repository.
@@ -426,9 +427,9 @@ export function Simulator({
                     <div className="justify-self-start">
                       <Tabs
                         variant="segmented"
-                        value={accountId}
-                        onValueChange={(v) => onAccount(String(v))}
-                        tabs={accounts.map((a) => ({ value: a.id, label: a.name }))}
+                        value={scope}
+                        onValueChange={(v) => onScope(String(v))}
+                        tabs={[{ value: "all", label: "All accounts" }, ...accounts.map((a) => ({ value: a.id, label: a.name }))]}
                       />
                     </div>
                   </Field>

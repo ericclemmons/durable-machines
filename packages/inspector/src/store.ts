@@ -344,14 +344,8 @@ export function cell<T>(initial: T) {
   return { set, use, get: () => value };
 }
 
-/**
- * A point in an object's history: one journal entry. `next` marks the start: the
- * moment just before that event, so the system shows as it was before anything happened.
- */
-export type Point = { owner: string; seq: number; at: number; next?: Point };
-
-/** The moment just before `first`. */
-export const startBefore = (first: Point): Point => ({ owner: first.owner, seq: first.seq - 1, at: first.at - 1, next: first });
+/** A point in an object's history: one journal entry. */
+export type Point = { owner: string; seq: number; at: number };
 
 // The event under the pointer in the events panel, and the one clicked to pin it.
 const hovered = cell<Point | undefined>(undefined);
