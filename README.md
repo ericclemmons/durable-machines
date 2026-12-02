@@ -13,10 +13,10 @@ Durable Machines runs one [XState v6](https://stately.ai/docs) actor in each Clo
 | Path | What |
 | --- | --- |
 | [`packages/durable-machines`](packages/durable-machines) | The npm package: `DurableMachine`, the outbox and Durable Object error handling (`.`), the client protocol types (`./protocol`), the debugger clock (`./clock`) and the graph coverage check (`./graph`). |
-| [`examples/bank`](examples/bank) | **Durable Bank**: one account per visitor, a Transfer saga per transfer, and one clearing house everyone shares. The live demo. |
-| [`examples/ci`](examples/ci) | A small CI system on four Durable Objects and a Workflow, with the live visualizer. |
+| [`examples/checkout`](examples/checkout) | **Checkout**: the checkout machine from the [stately.ai](https://stately.ai) home page, one Order per checkout and a Payment that calls a payment provider. The live demo. |
+| [`examples/bank`](examples/bank) | **Durable Bank**: one account per visitor, a Transfer saga per transfer, and one clearing house everyone shares. |
 | [`apps/docs`](apps/docs) | The [Nimbus](https://nimbus-docs.com) docs site. |
-| [`apps/site`](apps/site) | The one Worker that serves the docs at `/`, Durable Bank at `/bank/` and the CI example at `/ci/`. |
+| [`apps/site`](apps/site) | The one Worker that serves the docs at `/`, the checkout at `/checkout/` and Durable Bank at `/bank/`. |
 
 ## Try it
 
@@ -27,7 +27,7 @@ pnpm dev:docs   # just the docs, with live reload
 pnpm check      # typecheck + graph coverage
 ```
 
-`pnpm dev` serves the docs at `/`, Durable Bank at `/bank/` and the CI example at `/ci/`.
+`pnpm dev` serves the docs at `/`, the checkout at `/checkout/` and Durable Bank at `/bank/`.
 
 ## Deploy
 

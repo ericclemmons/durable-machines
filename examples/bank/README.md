@@ -4,7 +4,7 @@ A bank on three kinds of Durable Object, each running one XState v6 machine. Ope
 
 ```sh
 pnpm install   # from the repository root
-pnpm dev       # http://localhost:5173/bank/, with the docs and the CI example
+pnpm dev       # http://localhost:5173/bank/, with the docs and the checkout
 pnpm check     # typecheck + graph coverage
 ```
 
@@ -24,12 +24,12 @@ Two accounts always exist: `alice`, and `bob`, who starts frozen so a transfer t
 
 ## The canvas
 
-The page connects to your account and the Bank, then follows the wires: the Transfers your account talked to, and the accounts on their other end. Nothing in [`SystemMap.tsx`](src/app/SystemMap.tsx) knows about banks; it draws each object's machine definition and derives the wires from each object's journal and outbox.
+The page connects to your account and the Bank, then follows the wires: the Transfers your account talked to, and the accounts on their other end. Nothing in the [inspector](../../packages/inspector) knows about banks; it draws each object's machine definition and derives the wires from each object's journal and outbox.
 
 ## Naming
 
-The CI example has an `Account` too, and both run in one Worker, so this one is `BankAccount`: the class, its binding and its address (`BankAccount/<your IP>`). The page still labels it "Account" ([`objects.ts`](src/app/objects.ts)).
+The account's class is `BankAccount`: the class, its binding and its address (`BankAccount/<your IP>`). The page labels it "Account" ([`objects.ts`](src/app/objects.ts)).
 
 ## Deploy
 
-This example has no Worker of its own. [`apps/site`](../../apps/site) serves it at `/bank/`, next to the docs at `/` and the CI example at `/ci/`, and routes `/bank/api/*` to [`src/worker/index.ts`](src/worker/index.ts). The [Durable Bank](../../apps/docs/src/content/docs/examples/bank.mdx) docs page embeds it. To deploy, see [Deploy](../../README.md#deploy).
+This example has no Worker of its own. [`apps/site`](../../apps/site) serves it at `/bank/`, next to the docs at `/` and the checkout at `/checkout/`, and routes `/bank/api/*` to [`src/worker/index.ts`](src/worker/index.ts). The [Durable Bank](../../apps/docs/src/content/docs/examples/bank.mdx) docs page embeds it. To deploy, see [Deploy](../../README.md#deploy).

@@ -1,5 +1,5 @@
 {
-  "name": "@durable-machines/example-ci",
+  "name": "@durable-machines/example-checkout",
   "private": true,
   "type": "module",
   "exports": {

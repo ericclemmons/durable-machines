@@ -3,7 +3,7 @@ title: Durable Bank
 description: Three kinds of Durable Object that move money between visitors, live.
 tableOfContents: false
 sidebar:
-  order: 1
+  order: 2
 ---
 
 You get your own account, named by your IP address, with $100. Send money to a stranger and watch the Transfer move it. Send to `bob` to see a refund: his account starts frozen.
@@ -18,7 +18,7 @@ You get your own account, named by your IP address, with $100. Send money to a s
 | `Transfer/<id>` | transfer | The saga: `requested → review? → clearing → crediting → settling → completed`, or `→ refunding → refunded`. |
 | `Bank/global` | site | The clearing house everyone shares. It clears one transfer every 2.5 s, so yours waits behind strangers'. |
 
-The [CI example](/examples/ci/) runs in the same Worker and has its own `Account`, so this one is `BankAccount`. The page labels it "Account".
+The account's class is `BankAccount`; the page labels it "Account".
 
 - **Timers:** a transfer of $100 or more waits 12 s in `review`. It's an `after` timer, so it survives eviction.
 - **Messages:** every hop is a `deliver()` from one object's outbox. Each one waits 700 ms (the `pace` option) so you can see it travel.

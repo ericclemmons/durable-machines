@@ -1,0 +1,85 @@
+---
+title: Checkout
+description: The checkout machine from the stately.ai home page, with one Durable Object per order and a Payment that calls a payment provider.
+tableOfContents: false
+sidebar:
+  order: 1
+---
+
+The checkout machine from the [stately.ai](https://stately.ai) home page, as a plain XState v6 machine:
+
+```ts title="examples/checkout/src/machines/order.ts"
+export const orderMachine = setup({ /* schemas */ }).createMachine({
+  id: "order",
+  initial: "idle",
+  states: {
+    idle: { on: { ADD_ITEM: { target: "cart" } } },
+    cart: {
+      on: {
+        EMPTY: { target: "idle" },
+        CHECKOUT: ({ context }) => {
+          if (hasItems(context)) return { target: "address" };
+        },
+      },
+    },
+    address: {
+      on: {
+        SUBMIT: ({ event }) => {
+          if (isValidAddress(event.address)) return { target: "payment" };
+        },
+      },
+    },
+    payment: {
+      // A message to this order's Payment, which answers PAID or FAIL.
+      entry: ({ actions }, enq) => enq(actions.toPayment, { type: "payment.charge" }),
+      on: { PAID: { target: "confirmed" }, FAIL: { target: "declined" } },
+    },
+    declined: { on: { RETRY: { target: "payment" }, CANCEL: { target: "cart" } } },
+    confirmed: { on: { REFUND: { target: "refund" } } },
+    refund: { type: "final" },
+  },
+});
+```
+
+Each order is its own Durable Object. The machine's `toPayment` action becomes a message to that order's Payment:
+
+```ts title="examples/checkout/src/worker/objects.ts"
+export class Order extends DurableObject<Env> {
+  machine = new DurableMachine(this, orderMachine, {
+    input: (orderId) => ({ orderId }),
+    actions: { toPayment: (event) => this.machine.deliver("Payment", event.orderId, event) },
+  });
+
+  send(event: EventFromLogic<typeof orderMachine>, envelope?: Envelope) {
+    return this.machine.send(event, envelope);
+  }
+}
+
+// From the Worker:
+await env.Order.getByName("a1b2c3").send({ type: "CHECKOUT" });
+```
+
+## Try it
+
+Add an item, check out and submit. Pick the card that's declined first, then retry with one that goes through. Click any event to see the order as it was right after it.
+
+<Demo src="/checkout/" title="Durable checkout" />
+
+## What's running
+
+| Object | One per | What it does |
+| --- | --- | --- |
+| `Order/<id>` | checkout | The machine above: the cart, the address and where the order is. |
+| `Payment/<id>` | order | Charges the card. It invokes `chargeCard`, a call to the payment provider, and answers the Order with `PAID` or `FAIL`. After a refund, it invokes `refundCharge`. |
+
+The payment provider has three test cards: `4242` goes through, `0002` is declined, and `0119` times out once. **New order** opens another checkout; each one is a new pair of objects.
+
+## Why Durable Machines
+
+- **The order is the object.** Each checkout lives in one Durable Object, so two tabs adding items to the same order take turns, and the order is still there next week.
+- **The diagram shows the decisions.** `CHECKOUT` only leaves the cart `if (hasItems(context))`, and `SUBMIT` only if the address is valid. The diagram puts those conditions on the edges.
+- **Messages between objects aren't lost.** `deliver()` writes `payment.charge` in the same transaction as the move to `payment`. If the Payment can't be reached, the Order gets `outbox.failed` and goes to `declined`, so you can retry.
+- **Retries are part of the machine.** When the provider times out, the Payment waits 2 s in `retrying` (an `after` timer that survives eviction) and calls it again, up to 3 times. A declined card goes back to the Order, which can `RETRY` with another.
+- **Only the Payment says it's paid.** The page sends commands through the Worker, which never sends `PAID` or `FAIL`. Everyone can watch every object.
+
+Source: [`examples/checkout`](https://github.com/ericclemmons/durable-machines/tree/main/examples/checkout).

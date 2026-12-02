@@ -8,13 +8,13 @@ export type ObjectKind = {
   icon?: Icon;
   name?: string;
   purpose?: string;
-  /** How to show an object's name as its `#id` ("free-web-3" → "3"). Defaults to the name. */
+  /** How to show an object's name as its `#id` ("order-3" → "3"). Defaults to the name. */
   id?: (name: string) => string;
 };
 
 let kinds: Readonly<Record<string, ObjectKind>> = {};
 
-/** Tell the inspector about the app's kinds of object, keyed by class ("Account") or address ("Webhook Worker"). Call once at startup. */
+/** Tell the inspector about the app's kinds of object, keyed by class ("Order") or address ("Worker"). Call once at startup. */
 export function registerObjects(objects: Record<string, ObjectKind>) {
   kinds = { ...kinds, ...objects };
 }
@@ -36,7 +36,7 @@ export const objectLabelText = (address: string) => {
 export const objectPurpose = (address: string) => objectOf(address).purpose;
 
 /**
- * A Durable Object (or Workflow): icon, name, then its id as `#id`. `spread`
+ * A Durable Object (or another part, such as a Worker): icon, name, then its id as `#id`. `spread`
  * pushes the id to the right edge. Without the kind, it's the icon and id.
  */
 export function ObjectLabel({

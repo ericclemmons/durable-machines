@@ -54,7 +54,7 @@ export type ChartEdge = {
   target: string;
   labels: string[];
   guarded: boolean;
-  /** The conditions in the transition code that lead here, as written ("event.step === \"build\""), or "else". */
+  /** The conditions in the transition code that lead here, as written ("hasItems(context)"), or "else". */
   conditions: string[];
   /** The same, by the event label they guard ("" for a choice). */
   conditionsFor: Record<string, string[]>;
@@ -119,9 +119,9 @@ function targetsOf(transition: unknown): { targets: string[]; guarded: boolean }
 }
 
 /**
- * The choice state an event passed through, if it took one: `build.requested` in `ready.idle`
- * goes to `scheduling`, which picks `dispatching` in the same step, so the journal never
- * records `scheduling`. Read from the definition: the event's target from the state it left.
+ * The choice state an event passed through, if it took one: `transfer.start` creates a
+ * transfer in `requested`, which picks `review` in the same step, so the journal never
+ * records `requested`. Read from the definition: the event's target from the state it left.
  */
 export function choiceVia(definition: unknown, from: unknown, eventType: string) {
   // The deepest state handling the event wins, as XState picks it.
@@ -152,7 +152,7 @@ export function invokedBy(definition: unknown, from: unknown, to: unknown): stri
     .flatMap((id) => [stateConfig(definition, id)?.invoke].flat().flatMap((i) => (isRecord(i) && i.src ? [String(i.src)] : [])));
 }
 
-/** The invoked actor whose done or error event this is ("done: dispatchBuild" → "dispatchBuild"). */
+/** The invoked actor whose done or error event this is ("done: chargeCard" → "chargeCard"). */
 export function invokeReplying(event: { type: string; actorId?: unknown }, definition: unknown): string | undefined {
   const label = eventLabel(event, definition);
   return label === event.type ? undefined : label.slice(label.indexOf(": ") + 2);
@@ -412,14 +412,14 @@ export type SystemPart = {
   id: string;
   title: string;
   subtitle: string;
-  /** A machine definition, or nothing for a plain box (Worker, Workflow). */
+  /** A machine definition, or nothing for a plain box (a Worker, a payment provider). */
   definition?: unknown;
   direction?: "RIGHT" | "DOWN";
-  /** Nested parts, e.g. the build machine a Project spawns. */
+  /** Nested parts, e.g. a child machine an object spawns. */
   children?: SystemPart[];
   /** The object it draws, shown large while its machine is shut. Defaults to `title`. */
   address?: string;
-  /** Objects stacked behind this one, such as settled builds: how many, and what the stack says. */
+  /** Objects stacked behind this one, such as your other orders: how many, and what the stack says. */
   stack?: { count: number; text: string };
 };
 
@@ -597,7 +597,7 @@ export function missingEdges(chart: Chart, entries: ReadonlyArray<{ event: { typ
 
 /**
  * An event as the diagram labels it. An invoked actor's done or error event is named by
- * what it invoked ("done: dispatchBuild"), found from its actor id ("account.scheduler.dispatching:0").
+ * what it invoked ("done: chargeCard"), found from its actor id ("payment.charging:0").
  */
 export function eventLabel(event: { type: string; actorId?: unknown }, definition: unknown): string {
   const outcome = event.type === "xstate.done.actor" ? "done" : event.type === "xstate.error.actor" ? "error" : undefined;

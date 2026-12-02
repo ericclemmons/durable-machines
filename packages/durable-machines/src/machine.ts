@@ -344,7 +344,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
 
   /**
    * Wait before a hop that isn't an outbox message (a Workflow dispatch, a
-   * billing call): `pace` ms while the clock plays, or until released while it
+   * payment provider call): `pace` ms while the clock plays, or until released while it
    * is paused. Not durable: after eviction the invoked actor restarts and holds again.
    */
   async hold(to: string, eventType: string): Promise<void> {
