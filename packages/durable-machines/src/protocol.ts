@@ -4,6 +4,8 @@
 // After that it only receives MachineCommit frames: the events that were
 // processed and the snapshots of the actors they changed.
 
+import { Schema } from "effect";
+
 export type AnyEvent = { type: string; [key: string]: unknown };
 
 export type JournalEntry = {
@@ -67,7 +69,12 @@ export type HistoryRequest = { before?: number; limit?: number };
 /** Sent after a reset, and when an object made with `createdBy` is created: the client replaces its view. */
 export type MachineReset = { type: "xstate.reset"; view: MachineView };
 
-export type SendResult = { ok: true; value: unknown; duplicate?: boolean } | { ok: false; error: string };
+/** What `send` answers. A schema, so a client can decode the RPC result instead of casting it. */
+export const SendResult = Schema.Union([
+  Schema.Struct({ ok: Schema.Literal(true), value: Schema.Unknown, duplicate: Schema.optionalKey(Schema.Boolean) }),
+  Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
+]);
+export type SendResult = typeof SendResult.Type;
 
 /** A hop waiting for the debugger clock. `token` is what the owner needs to resume it. */
 export type ParkRequest = {

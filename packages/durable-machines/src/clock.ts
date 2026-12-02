@@ -59,7 +59,7 @@ export class Clock extends LifecycleCapability {
       const [head, ...rest] = this.#state.parked;
       if (!head) return undefined;
       this.#save({ parked: rest });
-      if (await this.#options.release(head).catch(() => false)) return head;
+      if (await this.#options.release(head).catch(this.#releaseFailed(head))) return head;
     }
   }
 
@@ -78,6 +78,14 @@ export class Clock extends LifecycleCapability {
     return first;
   }
 
+  /** A hop that couldn't be released: its owner is gone or failed. Log it and move on. */
+  #releaseFailed(item: Parked) {
+    return (error: unknown) => {
+      console.warn("Clock: release failed", item.owner, item.token, error);
+      return false;
+    };
+  }
+
   /** The hop a release just caused may take a moment to park. */
   async #awaitParked(): Promise<Parked | undefined> {
     for (let waited = 0; waited < 2_000 && !this.#state.parked.length; waited += 100) await scheduler.wait(100);
@@ -89,7 +97,7 @@ export class Clock extends LifecycleCapability {
     await this.#options.configure(this.#settings());
     const parked = this.#state.parked;
     this.#save({ parked: [] });
-    for (const item of parked) await this.#options.release(item).catch(() => false);
+    for (const item of parked) await this.#options.release(item).catch(this.#releaseFailed(item));
   }
 
   async pause(): Promise<void> {

@@ -377,7 +377,8 @@ async function run(raw: Raw, children: ElkNode[], direction: "RIGHT" | "DOWN"): 
     .filter((edge) => !hidden.has(edge.id))
     .map((edge) => {
       const meta = edges.find((e) => e.id === edge.id)!;
-      const container = (edge as ElkExtendedEdge & { container?: string }).container ?? "__root";
+      // ELK reports which node an edge was laid out in, outside its declared type.
+      const container = "container" in edge && typeof edge.container === "string" ? edge.container : "__root";
       const o = abs.get(container) ?? { x: 0, y: 0 };
       const points = (edge.sections ?? []).flatMap((s) => [s.startPoint, ...(s.bendPoints ?? []), s.endPoint]).map((p) => ({ x: p.x + o.x, y: p.y + o.y }));
       return {

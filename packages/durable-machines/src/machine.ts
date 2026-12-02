@@ -387,7 +387,11 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   }
 
   async #park(request: Omit<ParkRequest, "owner">) {
-    const result = await this.#options.park?.({ ...request, owner: this.#self }).catch(() => undefined);
+    const result = await this.#options.park?.({ ...request, owner: this.#self }).catch((error: unknown) => {
+      // The clock is a debugging aid: without it, the hop runs now.
+      console.warn("DurableMachine: park failed", request.token, error);
+      return undefined;
+    });
     // No clock, or it resumed play meanwhile: run now.
     if (!result?.parked) await this.release(request.token);
   }
