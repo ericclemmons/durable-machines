@@ -71,7 +71,7 @@ turn of its own.
 - An object loaded by ID without a name (Data Studio, the local explorer) aborts itself once that
   call ends, so the next call by name gets a named copy (workerd#8537). `classify()` treats
   that error and `.durableObjectReset` as retryable. `restartIfNameless()` is exported for
-  objects that install Lifecycle themselves, such as the CI example's Clock.
+  objects that install Lifecycle themselves, such as a debugger clock.
 
 ## Atomicity
 
@@ -124,16 +124,16 @@ Baseline: `923bdaa` (`main` after [PR #1](https://github.com/ericclemmons/durabl
 - With `createdBy` and the journal table, `cf dev` in `examples/bank`: each Transfer starts with
   `xstate.init` from `Account/127.0.0.1`; every `sent` entry follows the transition that queued it;
   `/api/view/transfer/nope` fails with "hasn't been created yet"; `xstate_journal` holds every
-  entry. `examples/ci`: a push to `acme/web` journals `sent build.requested` right after the
+  entry. The CI example (since removed): a push to `acme/web` journals `sent build.requested` right after the
   Project's `scm.event`, before the spawned build's `xstate.init`.
 
 - After rebasing on `main`: `pnpm check`, `pnpm --filter durable-machines build`, and
-  `cf build` in `examples/bank` and `examples/ci`: pass.
+  `cf build` in `examples/bank` and the CI example (since removed): pass.
 - `examples/bank` with `cf dev`: reset, deposit $60, send $10 to alice and $150 to bob.
   The $10 transfer completed. The $150 one waited in `review` and left on `xstate.after`
   12.01 s later, then bob (frozen) bounced it and it was refunded. Balance 150 (100 + 60 − 10),
   no holds, no dead letters. The `/bank/` page loads with no errors.
-- `examples/ci` with `cf dev`: a push to `acme/web` ends with `build.settled` on
+- The CI example (since removed) with `cf dev`: a push to `acme/web` ends with `build.settled` on
   `Project/free-web` and a delivered `build.finished`.
 - Earlier, on the old API, with `vite dev` end to end: push → Installation → Account → Project → BuildWorkflow →
   build child → `build.settled` → `build.finished` back to the Account. Fan-out to two
@@ -203,8 +203,8 @@ Missing:
   `delivered` stays in the type for entries written before.
 - `actors` is typed from the machine's `setup({ actors })`: unknown keys and actors with other
   input or output types are errors.
-- Machines must be pure. `examples/ci` now reads time from `ScmEvent.receivedAt`,
-  `build.step.at`, and the Account worker stamps `at` on a failed dispatch when it sends it.
+- Machines must be pure. Read time from the event (`at` on Durable Bank's commands), or
+  stamp it in the action that sends the message, never in a transition.
 
 ## Open questions
 
@@ -213,6 +213,6 @@ Missing:
 - `machineId` / `machineVersion` are not checked on restore, and `executionId` is not pinned.
   Neither matters while nothing is journaled by effect id.
 - A root that reaches `status: "error"` is persisted as is; nothing alerts.
-- Is a remote child worth it here? The Project's build children work co-located. A remote
-  build child would need the address mapping, a completion API and per-child placement
+- Is a remote child worth it here? Spawned children work co-located. A remote
+  child would need the address mapping, a completion API and per-child placement
   that `xstate/durable` does not have yet.

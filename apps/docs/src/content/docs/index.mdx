@@ -8,40 +8,40 @@ sidebar:
 
 Put an [XState v6](https://stately.ai/docs) machine in a Cloudflare Durable Object. It keeps its state, its timers and its messages to other objects, and you can watch every one of them happen.
 
-```ts title="src/transfer.ts"
+```ts title="src/order.ts"
 import { DurableObject } from "cloudflare:workers";
 import { DurableMachine, type Envelope } from "durable-machines";
-import { transferMachine, type TransferEvent } from "./machines/transfer";
+import { orderMachine, type OrderEvent } from "./machines/order";
 
-export class Transfer extends DurableObject<Env> {
-  machine = new DurableMachine(this, transferMachine, {
-    input: (id) => ({ transferId: id }),
+export class Order extends DurableObject<Env> {
+  machine = new DurableMachine(this, orderMachine, {
+    input: (id) => ({ orderId: id }),
     actions: {
-      toAccount: ({ accountId, event }) => this.machine.deliver("Account", accountId, event),
+      toPayment: (event) => this.machine.deliver("Payment", event.orderId, event),
     },
   });
 
-  send(event: TransferEvent, envelope?: Envelope) {
+  send(event: OrderEvent, envelope?: Envelope) {
     return this.machine.send(event, envelope);
   }
 }
 ```
 
-`transferMachine` is a plain XState machine. Send it an event from anywhere:
+`orderMachine` is a plain XState machine: the checkout from the [stately.ai](https://stately.ai) home page. Send it an event from anywhere:
 
 ```ts
-await env.Transfer.getByName("t-42").send({ type: "transfer.start", from: "you", to: "bob", amount: 25 });
+await env.Order.getByName("order-42").send({ type: "CHECKOUT" });
 ```
 
 ## This is what it looks like
 
-Below is **Durable Bank**, built this way. You have your own account. Send money to a stranger and watch the Transfer move it from object to object. Send to `bob` to see a refund: his account is frozen.
+Below is that checkout, built this way. Add an item, check out and pay. Pick the card that's declined to see the Payment answer `FAIL`, then retry with one that goes through.
 
-<Demo src="/bank/" title="Durable Bank" />
+<Demo src="/checkout/" title="Durable checkout" />
 
 ## Why
 
-A Durable Object is one entity that handles one request at a time: an order, a transfer, a build. That's exactly what an XState actor wants. Durable Machines does the plumbing in between:
+A Durable Object is one entity that handles one request at a time: an order, a payment, a bank account. That's exactly what an XState actor wants. Durable Machines does the plumbing in between:
 
 - **State survives.** The snapshot is saved after every transition and restored when the object wakes.
 - **Timers survive.** `after` and `timeout` wake the object with an alarm, even after it was evicted.
@@ -55,7 +55,7 @@ Other Durable Object frameworks show you an object's data. Durable Machines show
 
 <CardGrid>
   <Card title="Get started" href="/sdk/">Install it and run your first machine.</Card>
-  <Card title="Examples" href="/examples/">Durable Bank and a small CI system, live.</Card>
+  <Card title="Examples" href="/examples/">The Stately checkout and Durable Bank, live.</Card>
 </CardGrid>
 
 <Aside type="caution" title="Early work">
