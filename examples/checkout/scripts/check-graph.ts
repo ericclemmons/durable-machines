@@ -1,13 +1,11 @@
 // Fails when any machine has a transition whose destinations the diagrams can't see.
 import { machineToJSON } from "xstate";
 import { formatCoverage, graphCoverage } from "durable-machines/graph";
-import { accountMachine } from "../src/machines/account";
-import { buildMachine } from "../src/machines/build";
-import { installationMachine } from "../src/machines/installation";
-import { projectMachine } from "../src/machines/project";
+import { orderMachine } from "../src/machines/order";
+import { paymentMachine } from "../src/machines/payment";
 
 let failed = false;
-for (const machine of [installationMachine, accountMachine, projectMachine, buildMachine]) {
+for (const machine of [orderMachine, paymentMachine]) {
   const problems = graphCoverage(machineToJSON(machine));
   if (problems.length) {
     failed = true;

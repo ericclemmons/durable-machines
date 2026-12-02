@@ -229,9 +229,9 @@ importers:
       '@durable-machines/example-bank':
         specifier: workspace:*
         version: link:../../examples/bank
-      '@durable-machines/example-ci':
+      '@durable-machines/example-checkout':
         specifier: workspace:*
-        version: link:../../examples/ci
+        version: link:../../examples/checkout
       agents:
         specifier: ^0.33.0
         version: 0.33.0(@babel/core@8.1.2)(@babel/runtime@8.1.2)(@modelcontextprotocol/client@2.4.0)(react@19.3.1)(rolldown@1.2.19)(vite@8.3.8(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(zod@4.6.7)
@@ -316,7 +316,7 @@ importers:
         specifier: ^8.3.8
         version: 8.3.8(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
 
-  examples/ci:
+  examples/checkout:
     dependencies:
       '@cloudflare/kumo':
         specifier: ^2.19.0

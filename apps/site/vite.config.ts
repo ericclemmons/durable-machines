@@ -9,5 +9,5 @@ export default defineConfig({
   // The examples and the inspector are workspace packages: share one React, one Kumo and one agents client.
   resolve: { dedupe: ["react", "react-dom", "@cloudflare/kumo", "agents"] },
   publicDir: "../docs/dist",
-  environments: { client: { build: { rollupOptions: { input: ["bank/index.html", "ci/index.html"] } } } },
+  environments: { client: { build: { rollupOptions: { input: ["checkout/index.html", "bank/index.html"] } } } },
 });
