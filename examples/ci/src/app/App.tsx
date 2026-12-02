@@ -8,12 +8,18 @@ import { Machines } from "./Machines";
 import { Simulator } from "./Simulator";
 import type { ProjectRecord, Topology } from "./types";
 
-/** Keeps a WebSocket open to every object the selected account needs. */
-function Connections({ installationId, accountId, projects }: { installationId: string; accountId: string; projects: ProjectRecord[] }) {
+const ALL_ACCOUNTS = "all";
+
+/** Keeps a WebSocket open to every object the selected accounts need. */
+function Connections({ installationId, accountIds, projects }: { installationId: string; accountIds: readonly string[]; projects: ProjectRecord[] }) {
   useClockConnection();
   useMachine("Installation", installationId);
-  useMachine("Account", accountId);
-  return projects.map((p) => <ProjectConnection key={p.id} id={p.id} />);
+  return [...accountIds.map((id) => <AccountConnection key={id} id={id} />), ...projects.map((p) => <ProjectConnection key={p.id} id={p.id} />)];
+}
+
+function AccountConnection({ id }: { id: string }) {
+  useMachine("Account", id);
+  return null;
 }
 
 function ProjectConnection({ id }: { id: string }) {
@@ -28,7 +34,8 @@ function ProjectConnection({ id }: { id: string }) {
  */
 export function App() {
   const [topology, setTopology] = useState<Topology>();
-  const [accountId, setAccountId] = useState(() => new URLSearchParams(location.search).get("account") ?? "free-account");
+  // An account id, or every account: one webhook can reach Projects in several accounts.
+  const [scope, setScope] = useState(() => new URLSearchParams(location.search).get("account") ?? ALL_ACCOUNTS);
   const [open, setOpen] = useState(() => localStorage.getItem("panel:events") !== "closed");
   useEffect(() => localStorage.setItem("panel:events", open ? "open" : "closed"), [open]);
   useEffect(() => {
@@ -36,13 +43,14 @@ export function App() {
   }, []);
 
   if (!topology) return <div className="p-8 text-kumo-subtle">Loading…</div>;
-  const projects = Object.values(topology.projects).filter((p) => p.accountId === accountId);
+  const accountIds = scope in topology.accounts ? [scope] : Object.keys(topology.accounts).toSorted();
+  const projects = Object.values(topology.projects).filter((p) => accountIds.includes(p.accountId));
   const [installation] = Object.values(topology.installations);
   const installationId = installation!.id;
 
   return (
     <ShikiProvider engine="javascript" languages={["json"]}>
-      <Connections installationId={installationId} accountId={accountId} projects={projects} />
+      <Connections installationId={installationId} accountIds={accountIds} projects={projects} />
       <Sidebar.Provider
         side="left"
         collapsible="offcanvas"
@@ -71,7 +79,7 @@ export function App() {
                     Workers Builds
                   </Text>
                   <Text size="xs" variant="secondary">
-                    XState v6 on Durable Objects · {topology.accounts[accountId]?.name}
+                    XState v6 on Durable Objects · {topology.accounts[scope]?.name ?? "All accounts"}
                   </Text>
                 </div>
                 <Button
@@ -85,7 +93,7 @@ export function App() {
                 />
               </header>
             }
-            footer={<Simulator projects={projects} accounts={Object.values(topology.accounts)} accountId={accountId} onAccount={setAccountId} />}
+            footer={<Simulator projects={projects} accounts={Object.values(topology.accounts)} scope={scope} onScope={setScope} />}
           />
           <Sidebar.ResizeHandle />
         </Sidebar>
@@ -101,7 +109,7 @@ export function App() {
               className="absolute left-3 top-3 z-20"
             />
           )}
-          <Machines key={accountId} accountId={accountId} installationId={installationId} projects={projects} />
+          <Machines key={scope} accountIds={accountIds} installationId={installationId} projects={projects} />
         </main>
       </Sidebar.Provider>
     </ShikiProvider>

@@ -83,6 +83,13 @@ const finished = (c: AccountContext, buildId: string, outcome: Outcome): Account
 const dispatchingTicket = (c: AccountContext) => c.running.find((r) => r.phase === "dispatching");
 const slots = (c: AccountContext) => c.entitlements?.maxConcurrentBuilds ?? 0;
 
+// The scheduling checks, named so the diagram's `if` labels read as the decision they make.
+/** Fewer builds run than the account's limit. */
+const hasFreeSlot = (c: AccountContext) => c.running.length < slots(c);
+/** Builds wait, and there are no entitlements to say how many may run. */
+const isBlocked = (c: AccountContext) => !c.entitlements && c.queue.length > 0;
+const isIdle = (c: AccountContext) => c.running.length === 0;
+
 /**
  * Owns build concurrency for every Project in the account.
  * - `entitlements` keeps a cached copy of the billing backend's limits fresh.
@@ -207,14 +214,14 @@ export const accountMachine = setup({
           description: "The build loop: start the next queued build if a slot is free",
           choice: ({ context }) => {
             const [next, ...rest] = context.queue;
-            if (next && context.running.length < slots(context)) {
+            if (next && hasFreeSlot(context)) {
               return {
                 target: "dispatching",
                 context: { ...context, queue: rest, running: [...context.running, { ...next, phase: "dispatching" as const }] },
               };
             }
-            if (!context.entitlements && context.queue.length > 0) return { target: "ready.blocked" };
-            if (context.running.length === 0) return { target: "ready.idle" };
+            if (isBlocked(context)) return { target: "ready.blocked" };
+            if (isIdle(context)) return { target: "ready.idle" };
             if (context.queue.length > 0) return { target: "ready.saturated" };
             return { target: "ready.building" };
           },
