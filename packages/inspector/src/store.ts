@@ -254,11 +254,11 @@ export function useView(agent: string, name: string) {
   return { key, view: views.get(key), send, connected: connected.has(key) };
 }
 
-/** Send a client-allowed event to a connected object by key ("Project/free-web"). */
+/** Send a client-allowed event to a connected object by key ("Order/a1b2c3"). */
 export const sendTo = (key: string, event: AnyEvent): Promise<SendResult> =>
   senders.get(key)?.(event) ?? Promise.resolve({ ok: false, error: "Not connected" });
 
-/** Call one of a connected object's client callables by key ("Project/free-web"). */
+/** Call one of a connected object's client callables by key ("Order/a1b2c3"). */
 export const callOn = (key: string, method: string, args: unknown[]): Promise<unknown> =>
   callers.get(key)?.(method, args) ?? Promise.reject(new Error(`${key} is not connected`));
 
@@ -360,17 +360,17 @@ export function useInspected(): Point | undefined {
   return h ?? p;
 }
 
-/** The diagram node you clicked ("part:account", "free-web:build/running.cloning"): zoomed to, and its object's state shown. */
+/** The diagram node you clicked ("part:Order~a1b2c3", "Order~a1b2c3/cart"): zoomed to, and its object's state shown. */
 const selectedNode = cell<string | undefined>(undefined);
 export const setSelectedNode = selectedNode.set;
 export const useSelectedNode = selectedNode.use;
 
-// The app is sending something the system will react to (a command, a scenario's webhooks).
+// The app is sending something the system will react to (a command, a scripted scenario).
 const sending = cell(false);
 export const setSending = sending.set;
 export const useSending = sending.use;
 
-/** Is a view still working, beyond its outbox? The app knows: a dispatch, a running build. */
+/** Is a view still working, beyond its outbox? The app knows: a call to a payment provider, say. */
 export type Busy = (key: string, view: MachineView) => boolean;
 
 /** Something is still moving: something being sent, a parked or queued message, or a view `busy` says is working. */

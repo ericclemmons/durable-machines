@@ -22,9 +22,9 @@ const KIND: Record<JournalEntry["kind"], { text: string; className: string }> = 
 
 /**
  * A transition as short lines: one per parallel region that changed, with the
- * shared path written once ("installed.active: no_token → token_valid").
+ * shared path written once ("checkout.payment: charging → retrying").
  * A transition that stays put shows the state it stays in. `via` is a choice state
- * it passed through on the way ("ready.idle → ◇ scheduling → dispatching").
+ * it passed through on the way ("∅ → ◇ requested → review").
  */
 function changeLines(from: unknown, to: unknown, via?: string): string[] {
   const before = formatValue(from).split(", ").filter(Boolean);
@@ -52,7 +52,7 @@ function changeLines(from: unknown, to: unknown, via?: string): string[] {
   return lines.map((l, i) => (i === at ? l.replace(" → ", ` → ◇ ${via.split(".").at(-1) ?? via} → `) : l));
 }
 
-/** Something still running inside an object, listed below the newest event: a build's steps, say. */
+/** Something still running inside an object, listed below the newest event: a call to a payment provider, say. */
 export type Running = { key: string; owner: string; actor?: string; value: unknown };
 
 export type EventPanelProps = {
@@ -60,7 +60,7 @@ export type EventPanelProps = {
   footer?: ReactNode;
   /** What to say before the first event. */
   emptyText?: string;
-  /** A child actor's name on a row, after its object ("build #3"). */
+  /** A child actor's name on a row, after its object ("child #3"). */
   actorLabel?: (actor: string) => string;
   /** What's still running, listed with the messages on their way. */
   running?: (views: Array<[string, MachineView]>) => Running[];

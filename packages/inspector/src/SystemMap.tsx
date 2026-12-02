@@ -28,7 +28,7 @@ export type ActorPart = (owner: string, entry: JournalEntry) => string | undefin
 /** One part's state at a point: its machine's value, and whether it reached a final state. */
 export type PartState = { part: string; value: unknown; done?: boolean };
 /**
- * The parts an invoked actor stands for, by its `src`: `{ dispatchBuild: { part: "workflow", label: "create()" } }`.
+ * The parts an invoked actor stands for, by its `src`: `{ chargeCard: { part: "provider", label: "charge card" } }`.
  * Its call and its reply light the wire from the invoking machine's part to `part` labelled `label`,
  * and an event that makes or answers the call frames that wire.
  */
@@ -266,7 +266,7 @@ export function SystemMap({
   }
   const partFor = (id: string) => (id.startsWith("part:") ? id.slice(5) : id.slice(0, id.indexOf("/")));
   const wireKey = (edge: ChartEdge, text: string) => `${partFor(edge.source)}→${partFor(edge.target)}|${text}`;
-  // A choice state is passed through within one event (ready.idle → scheduling → dispatching),
+  // A choice state is passed through within one event (requested → review),
   // so it's never active: light the event's edge into it and the branch it took.
   const choices = new Set(chart.nodes.filter((n) => n.kind === "choice").map((n) => n.id));
   const via = new Set(

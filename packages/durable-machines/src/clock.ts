@@ -16,8 +16,8 @@ export type ClockOptions = {
  * A debugger clock for the whole system, in one Durable Object.
  *
  * While playing, every hop runs after `pace` ms. While paused, hops park here
- * in arrival order instead: outbox messages, the Account's Workflow dispatch,
- * and each BuildWorkflow step. `next()` releases the oldest one, so you can
+ * in arrival order instead: outbox messages and every `hold()`, such as a call
+ * to a payment provider. `next()` releases the oldest one, so you can
  * step through the system one frame at a time.
  */
 export class Clock extends LifecycleCapability {
@@ -65,7 +65,7 @@ export class Clock extends LifecycleCapability {
 
   /**
    * Run hops until the next one would reach a different object. A run of
-   * Workflow steps into one Project counts as one machine, for example.
+   * hops into one object counts as one machine.
    */
   async nextMachine(): Promise<Parked | undefined> {
     const first = await this.next();
