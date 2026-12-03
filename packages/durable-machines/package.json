@@ -17,6 +17,7 @@
     "./protocol": "./src/protocol.ts",
     "./clock": "./src/clock.ts",
     "./graph": "./src/graph-coverage.ts",
+    "./durability": "./src/durability.ts",
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -27,6 +28,7 @@
       "./protocol": { "types": "./dist/protocol.d.ts", "default": "./dist/protocol.js" },
       "./clock": { "types": "./dist/clock.d.ts", "default": "./dist/clock.js" },
       "./graph": { "types": "./dist/graph-coverage.d.ts", "default": "./dist/graph-coverage.js" },
+      "./durability": { "types": "./dist/durability.d.ts", "default": "./dist/durability.js" },
       "./package.json": "./package.json"
     }
   },
@@ -38,12 +40,17 @@
   },
   "peerDependencies": {
     "agents": "^0.33.0",
+    "durability": "5.6.1",
     "effect": "^4.1.4",
     "xstate": "^6.0.0-beta.3"
+  },
+  "peerDependenciesMeta": {
+    "durability": { "optional": true }
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261118.1",
     "agents": "^0.33.0",
+    "durability": "5.6.1",
     "effect": "^4.1.4",
     "typescript": "^7.0.2",
     "xstate": "^6.0.0-beta.3"

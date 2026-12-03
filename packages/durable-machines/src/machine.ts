@@ -184,6 +184,9 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   #overloads = new Map<string, number>();
   #clock: ClockSettings = { playing: true, pace: 0 };
   #holds = new Map<string, () => void>();
+  #commitWaiters: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+  /** True while the in-memory state is the one in storage: just saved, or just restored and not moved since. */
+  #atCheckpoint = false;
 
   /**
    * Run `logic` in the Durable Object `host`. Call it from a field initializer:
@@ -353,6 +356,26 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     const released = new Promise<void>((resolve) => this.#holds.set(token, resolve));
     await this.#park({ token, to, eventType });
     return released;
+  }
+
+  /**
+   * Resolve once the state that started the caller is in storage. Invoked actors
+   * call it before an external effect, so a turn that rolls back never caused one.
+   * Rejects when that turn fails and the object reboots from its last checkpoint.
+   */
+  afterCommit(): Promise<void> {
+    if (!this.#inTurn || this.#atCheckpoint) return Promise.resolve();
+    return new Promise((resolve, reject) => this.#commitWaiters.push({ resolve, reject }));
+  }
+
+  /** On save, resolve every waiter. On boot, reject the previous execution's: their turn never committed. */
+  #settleCommitWaiters(saved: boolean) {
+    const waiters = this.#commitWaiters;
+    this.#commitWaiters = [];
+    for (const waiter of waiters) {
+      if (saved) waiter.resolve();
+      else waiter.reject(new Error(`${this.#self} rolled back the turn that started this`));
+    }
   }
 
   /** Delay, in ms, the clock adds to every hop while playing. */
@@ -581,6 +604,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     try {
       const [state, effects] = durable.transition(this.#state as SnapshotFrom<TLogic>, event as EventFromLogic<TLogic>);
       this.#state = state;
+      this.#atCheckpoint = false;
       await durable.executeEffects(effects);
     } finally {
       this.#source = undefined;
@@ -608,6 +632,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       // The child is gone: its timer is stale.
       if (!ref) continue;
       this.#source = owner;
+      this.#atCheckpoint = false;
       try {
         deliverEvent(ref, ref, event);
       } finally {
@@ -620,6 +645,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   async #boot() {
     const generation = ++this.#generation;
     this.#retire();
+    this.#atCheckpoint = false;
+    this.#settleCommitWaiters(false);
     const live = () => generation === this.#generation;
     const { kv, sql } = this.lifecycle.storage;
     sql.exec("CREATE TABLE IF NOT EXISTS xstate_journal (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, entry TEXT NOT NULL)");
@@ -669,6 +696,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
         this.#record({ kind: "restored", actor: logic.id, event: { type: "xstate.init" }, from: null, to: value ?? status, source: "external" });
       }
       await durable.executeEffects(effects);
+      if (saved) this.#atCheckpoint = true;
     } finally {
       this.#restoring = false;
       this.#anchor = undefined;
@@ -758,6 +786,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     });
     if (ref.address === this.#durable?.rootAddress) this.#anchor = entry;
     if (unhandled) this.#unhandled.set(event.event, entry);
+    else if (!this.#restoring) this.#atCheckpoint = false;
     // A live child moved outside a turn: commit it.
     if (!this.#inTurn) this.#kick();
   }
@@ -836,6 +865,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       }
       this.#armWake();
     });
+    this.#atCheckpoint = true;
+    this.#settleCommitWaiters(true);
     this.#journal.push(...this.#fresh.splice(0));
     const max = this.#options.journalSize ?? 120;
     if (this.#journal.length > max) this.#journal.splice(0, this.#journal.length - max);

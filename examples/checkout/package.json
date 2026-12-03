@@ -9,13 +9,15 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "check:graph": "jiti scripts/check-graph.ts",
-    "check": "tsc --noEmit && pnpm check:graph"
+    "check": "tsc --noEmit && pnpm check:graph",
+    "probe:durability": "node scripts/durability-probe.ts"
   },
   "dependencies": {
     "@cloudflare/kumo": "^2.19.0",
     "@durable-machines/inspector": "workspace:*",
     "@phosphor-icons/react": "^2.1.10",
     "agents": "^0.33.0",
+    "durability": "5.6.1",
     "durable-machines": "workspace:*",
     "effect": "^4.1.4",
     "elkjs": "^0.12.1",
@@ -26,7 +28,9 @@
   "devDependencies": {
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
     "jiti": "^2.7.0",
+    "miniflare": "5.20261117.0-beta",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"

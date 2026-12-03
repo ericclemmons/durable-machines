@@ -7,3 +7,6 @@ allowBuilds:
   esbuild: true
   workerd: true
   core-js-pure: false
+
+minimumReleaseAgeExclude:
+  - durability@5.6.1

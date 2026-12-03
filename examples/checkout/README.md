@@ -19,6 +19,7 @@ pnpm check     # typecheck + graph coverage
 - **Test cards:** `4242` goes through, `0002` is declined, and `0119` times out once. After a timeout the Payment waits 2 s in `retrying` (an `after` timer) and calls the provider again, up to 3 times.
 - **Retries:** a declined Order takes `RETRY` with another card, which sends a new `payment.charge`.
 - **Only the Payment says it's paid.** The page sends commands through the Worker (`POST /checkout/api/orders/<id>`), which looks up prices in the catalog and never sends `PAID` or `FAIL`. Everyone can watch every object over WebSocket.
+- **Provider calls are durable.** `chargeCard` and `refundCharge` are [durability](https://www.npmjs.com/package/durability) operations keyed by order, attempt and try (`durableInvoke` from `durable-machines/durability`). If the Payment restarts mid-charge, the restored invoke reattaches to the same call, and a retry sends the provider the same idempotency key. `pnpm probe:durability` checks this in Miniflare and counts storage writes against `main`'s Payment.
 - **Every hop waits 700 ms** (`pace` in [`objects.ts`](src/worker/objects.ts)) so you can see messages travel.
 
 ## The canvas
