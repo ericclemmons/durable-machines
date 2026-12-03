@@ -1,6 +1,7 @@
 import { Button, Sidebar, Text } from "@cloudflare/kumo";
 import { ShikiProvider } from "@cloudflare/kumo/code";
 import { BankIcon, SidebarSimpleIcon } from "@phosphor-icons/react";
+import { Schema } from "effect";
 import { useEffect, useState } from "react";
 import { EventPanel, useAllViews, useMachine } from "@durable-machines/inspector";
 import { BankMap } from "./BankMap";
@@ -37,13 +38,22 @@ function useFollowed(me: string) {
   return [me, ...transfers.reverse(), ...accounts, "Bank/global"];
 }
 
+const decodeMe = Schema.decodeUnknownSync(Schema.Struct({ accountId: Schema.String }));
+
 export function App() {
   const [accountId, setAccountId] = useState<string>();
+  const [loadError, setLoadError] = useState<string>();
   const [open, setOpen] = useState(() => localStorage.getItem("panel:events") !== "closed");
   useEffect(() => localStorage.setItem("panel:events", open ? "open" : "closed"), [open]);
   useEffect(() => {
-    fetch("/bank/api/me").then(async (r) => setAccountId(((await r.json()) as { accountId: string }).accountId));
+    fetch("/bank/api/me")
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+        setAccountId(decodeMe(await r.json()).accountId);
+      })
+      .catch((error: unknown) => setLoadError(String(error)));
   }, []);
+  if (loadError) return <div className="p-8 text-kumo-danger">Couldn't open your account ({loadError}). Reload to try again.</div>;
   if (!accountId) return <div className="p-8 text-kumo-subtle">Opening your account…</div>;
   return <Bank me={`BankAccount/${accountId}`} accountId={accountId} open={open} setOpen={setOpen} />;
 }

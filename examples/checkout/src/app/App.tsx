@@ -1,6 +1,7 @@
 import { Button, Sidebar, Text } from "@cloudflare/kumo";
 import { ShikiProvider } from "@cloudflare/kumo/code";
 import { ShoppingCartIcon, SidebarSimpleIcon } from "@phosphor-icons/react";
+import { Option, Schema } from "effect";
 import { useEffect, useRef, useState } from "react";
 import type { MachineView } from "durable-machines/protocol";
 import { EventPanel, setPinned, setSelectedNode, useMachine, type Busy, type Running } from "@durable-machines/inspector";
@@ -18,15 +19,21 @@ function Connection({ address }: { address: string }) {
   return null;
 }
 
+const decodeOrder = Schema.decodeUnknownSync(Schema.Struct({ orderId: Schema.String }));
+// Saved by an older version, or edited by hand: start over rather than fail.
+const decodeSaved = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 const newOrder = async () => {
   const response = await fetch("/checkout/api/orders", { method: "POST" });
-  return ((await response.json()) as { orderId: string }).orderId;
+  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  return decodeOrder(await response.json()).orderId;
 };
 
 /** Your orders, newest first, kept in this browser. */
 function useOrders() {
-  const [orders, setOrders] = useState<string[]>(() => JSON.parse(localStorage.getItem("checkout:orders") ?? "[]") as string[]);
+  const [orders, setOrders] = useState<string[]>(() => [...Option.getOrElse(decodeSaved(localStorage.getItem("checkout:orders") ?? "[]"), () => [])]);
   const [current, setCurrent] = useState<string | undefined>(orders[0]);
+  const [error, setError] = useState<string>();
   const started = useRef(false);
   useEffect(() => localStorage.setItem("checkout:orders", JSON.stringify(orders)), [orders]);
   // What you were looking at belongs to the last order.
@@ -36,9 +43,14 @@ function useOrders() {
     setCurrent(orderId);
   };
   const open = async () => {
-    const orderId = await newOrder();
-    setOrders((list) => [orderId, ...list].slice(0, KEEP));
-    pick(orderId);
+    try {
+      const orderId = await newOrder();
+      setError(undefined);
+      setOrders((list) => [orderId, ...list].slice(0, KEEP));
+      pick(orderId);
+    } catch (cause) {
+      setError(String(cause));
+    }
   };
   useEffect(() => {
     // The first visit opens one order to start with.
@@ -47,7 +59,7 @@ function useOrders() {
     void open();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  return { orders, current, pick, open };
+  return { orders, current, pick, open, error };
 }
 
 const isCalling = (key: string, view: MachineView) => key.startsWith("Payment/") && CALLING.has(String(view.root.value));
@@ -61,7 +73,12 @@ export function App() {
   const [open, setOpen] = useState(() => localStorage.getItem("panel:events") !== "closed");
   useEffect(() => localStorage.setItem("panel:events", open ? "open" : "closed"), [open]);
   const orders = useOrders();
-  if (!orders.current) return <div className="p-8 text-kumo-subtle">Opening an order…</div>;
+  if (!orders.current)
+    return orders.error ? (
+      <div className="p-8 text-kumo-danger">Couldn't open an order ({orders.error}). Reload to try again.</div>
+    ) : (
+      <div className="p-8 text-kumo-subtle">Opening an order…</div>
+    );
   const order = `Order/${orders.current}`;
   const payment = `Payment/${orders.current}`;
   return (
