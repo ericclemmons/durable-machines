@@ -6,6 +6,7 @@ The checkout machine from the [stately.ai](https://stately.ai) home page, on two
 pnpm install   # from the repository root
 pnpm dev       # http://localhost:5173/checkout/, with the docs and Durable Bank
 pnpm check     # typecheck + graph coverage
+pnpm test      # model-based tests against the real Durable Objects
 ```
 
 ## The objects
@@ -20,6 +21,22 @@ pnpm check     # typecheck + graph coverage
 - **Retries:** a declined Order takes `RETRY` with another card, which sends a new `payment.charge`.
 - **Only the Payment says it's paid.** The page sends commands through the Worker (`POST /checkout/api/orders/<id>`), which looks up prices in the catalog and never sends `PAID` or `FAIL`. Everyone can watch every object over WebSocket.
 - **Every hop waits 700 ms** (`pace` in [`objects.ts`](src/worker/objects.ts)) so you can see messages travel.
+
+## Tests
+
+[`test/model.ts`](test/model.ts) walks the Order machine with `xstate/graph` and makes one path per transition: the shortest way to its source state, then its event. [`test/paths.test.ts`](test/paths.test.ts) runs every path against the real Order and Payment objects in workerd, through the Worker, and checks the Order against the model after each step. Each path runs twice: once live, and once with both objects evicted after every step, so each step starts from a restored snapshot.
+
+After the paths, the test reads every object's journal and fails if a transition the running system can take was never taken, or if one was taken that the model doesn't have. It prints the coverage:
+
+```text
+Order: states 7/7, transitions 9/11
+  needs a fault, not run here: "payment" -outbox.failed-> "declined"
+  needs a fault, not run here: "declined" -PAID-> "confirmed"
+Payment: states 7/7, transitions 8/9
+  needs a fault, not run here: "refunding" -xstate.error.actor-> "charged"
+```
+
+[`test/durable.test.ts`](test/durable.test.ts) causes the faults: it crashes every object mid-charge, mid-retry and with a message in the outbox, repeats a message, and swaps the Order's `Payment` binding for one that refuses, fails, or loses the answer. The provider's refund never fails, so `refunding → charged` stays untested.
 
 ## The canvas
 
