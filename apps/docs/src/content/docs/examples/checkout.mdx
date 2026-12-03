@@ -78,7 +78,7 @@ The payment provider has three test cards: `4242` goes through, `0002` is declin
 
 - **The order is the object.** Each checkout lives in one Durable Object, so two tabs adding items to the same order take turns, and the order is still there next week.
 - **The diagram shows the decisions.** `CHECKOUT` only leaves the cart `if (hasItems(context))`, and `SUBMIT` only if the address is valid. The diagram puts those conditions on the edges.
-- **Messages between objects aren't lost.** `deliver()` writes `payment.charge` in the same transaction as the move to `payment`. If the Payment can't be reached, the Order gets `outbox.failed` and goes to `declined`, so you can retry.
+- **Messages between objects aren't lost.** `deliver()` writes `payment.charge` in the same transaction as the move to `payment`. If the Payment can't be reached, the Order gets `outbox.failed` and goes to `declined`, so you can retry. A failed delivery may still have arrived, so a late `PAID` confirms a declined order, and a failure that arrives after the order moved on only sets a notice.
 - **Retries are part of the machine.** When the provider times out, the Payment waits 2 s in `retrying` (an `after` timer that survives eviction) and calls it again, up to 3 times. A declined card goes back to the Order, which can `RETRY` with another.
 - **Only the Payment says it's paid.** The page sends commands through the Worker, which never sends `PAID` or `FAIL`. Everyone can watch every object.
 
