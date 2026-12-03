@@ -42,3 +42,21 @@ Handle it in the machine to undo what the message started. Durable Bank's Transf
 "outbox.failed": ({ context, event }) =>
   event.eventType === "transfer.credit" ? { target: ".refunding", context: { ...context, reason: event.reason } } : { context },
 ```
+
+## Sending from outside a machine
+
+A Worker route, a Workflow or another service can call `send(event, envelope)` itself. Give it an envelope when a retry could send the same message again:
+
+```ts
+await step.do("report failed", () =>
+  env.Build.getByName(buildId).send(
+    { type: "build.completed", outcome: "failed" },
+    { messageId: `${instanceId}:report failed`, from: `BuildWorkflow/${instanceId}` },
+  ),
+);
+```
+
+The receiver drops any message whose `messageId` it has already processed. So one id must mean one message:
+
+- **Reuse an id for a retry** of the same message, for example a Workflow step's name, so a replayed step isn't run twice.
+- **Never reuse it for a different message.** If a success report and a failure report share an id, and the success report reached the object but its reply was lost, the failure report is dropped as a duplicate. Give each its own step name and id.

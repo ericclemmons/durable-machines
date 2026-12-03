@@ -404,6 +404,9 @@ importers:
       agents:
         specifier: ^0.33.0
         version: 0.33.0(@babel/core@8.1.2)(@babel/runtime@8.1.2)(@modelcontextprotocol/client@2.4.0)(react@19.3.1)(rolldown@1.2.19)(vite@8.3.8(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))(zod@4.6.7)
+      effect:
+        specifier: ^4.1.4
+        version: 4.1.4
       elkjs:
         specifier: ^0.12.1
         version: 0.12.1

@@ -1,9 +1,20 @@
+import { Option, Schema } from "effect";
+
 export { Bank, BankAccount, Transfer } from "./objects";
 
-type Action =
-  | { action: "deposit" | "withdraw"; amount: number }
-  | { action: "send"; amount: number; to: string }
-  | { action: "freeze" | "unfreeze" | "reset" };
+// The machine checks the amount's range, so its answer explains a bad one.
+const Amount = Schema.Number;
+const Action = Schema.Union([
+  Schema.Struct({ action: Schema.Literals(["deposit", "withdraw"]), amount: Amount }),
+  Schema.Struct({ action: Schema.Literal("send"), amount: Amount, to: Schema.String }),
+  Schema.Struct({ action: Schema.Literals(["freeze", "unfreeze", "reset"]) }),
+]);
+
+/** A request body as an action, or undefined when it isn't valid JSON or isn't an action. */
+const actionOf = async (request: Request) => {
+  const json: unknown = await request.json().catch(() => undefined);
+  return Option.getOrUndefined(Schema.decodeUnknownOption(Action)(json));
+};
 
 /** Your account is named by your IP address, so it's the same account on every device behind it. */
 const accountOf = (request: Request) => request.headers.get("CF-Connecting-IP") ?? "127.0.0.1";
@@ -22,7 +33,8 @@ export default {
     if (url.pathname === "/bank/api/me" && request.method === "POST") {
       const accountId = accountOf(request);
       const account = env.BankAccount.getByName(accountId);
-      const input = await request.json<Action>();
+      const input = await actionOf(request);
+      if (!input) return Response.json({ ok: false, error: "Invalid action" }, { status: 400 });
       const at = Date.now();
       if (input.action === "reset") {
         await account.reset();
@@ -34,7 +46,7 @@ export default {
           : input.action === "deposit" || input.action === "withdraw"
             ? { type: input.action, amount: input.amount, at }
             : { type: input.action };
-      return Response.json(await account.send(event as never));
+      return Response.json(await account.send(event));
     }
 
     if (url.pathname.startsWith("/bank/api/view/")) {

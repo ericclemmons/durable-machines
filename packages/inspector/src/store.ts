@@ -1,7 +1,19 @@
 import { useAgent } from "agents/react";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import type { AnyEvent, ClockFrame, ClockState, JournalEntry, MachineCommit, MachineReset, MachineView, SendResult } from "durable-machines/protocol";
+import { Schema } from "effect";
+import {
+  SendResult,
+  type AnyEvent,
+  type ClockFrame,
+  type ClockState,
+  type JournalEntry,
+  type MachineCommit,
+  type MachineReset,
+  type MachineView,
+} from "durable-machines/protocol";
 import { formatValue } from "./graph";
+
+const decodeSendResult = Schema.decodeUnknownSync(SendResult);
 
 // Every connected Durable Object's live view, keyed by "Class/name", so the
 // events panel and system map can read all of them.
@@ -226,7 +238,10 @@ export function useMachine(agent: string, name: string, onFrame?: (frame: { type
       else onFrame?.(frame);
     },
   });
-  const send = useCallback((event: AnyEvent) => connection.call("send", [event]) as Promise<SendResult>, [connection]);
+  const send = useCallback(
+    async (event: AnyEvent): Promise<SendResult> => decodeSendResult(await connection.call("send", [event])),
+    [connection],
+  );
   useEffect(() => {
     senders.set(key, send);
     callers.set(key, (method, args) => connection.call(method, args));
