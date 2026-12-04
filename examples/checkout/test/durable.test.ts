@@ -116,7 +116,7 @@ describe("messages", () => {
     await post(orderId, { type: "SUBMIT", address: ADDRESS, card: "4242" });
     const view = await orderIn(orderId, "declined", 30_000);
     const kinds = view.journal.map((e) => e.kind);
-    // Lifecycle tries 5 times; each failure is journaled before the message is given up.
+    // The outbox tries 5 times; each failure is journaled before the message is given up.
     expect(kinds.filter((k) => k === "retrying")).toHaveLength(5);
     expect(kinds).toContain("dead-letter");
     expect(view.root.context.notice).toMatch(/^Couldn't reach the payment service: Gave up: network down/);

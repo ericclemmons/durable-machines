@@ -11,6 +11,8 @@ new DurableMachine(host, machine, options?)
 
 Create it in a field of your Durable Object class, passing `this` as `host`. It installs everything the object needs: storage, alarms, and WebSocket handling for clients. One object runs one machine.
 
+The machine owns the object's `alarm()`: it runs [`durability`](https://github.com/avenceslau/durability)'s scheduler, which wakes timers, delivers the outbox and trims the journal. Don't define `alarm()` on the class; the constructor throws if you do. For scheduled work of your own, attach a `durability` helper with `{ context: this.ctx }`; it joins the same scheduler.
+
 ```ts
 export class Transfer extends DurableObject<Env> {
   machine = new DurableMachine(this, transferMachine, {
