@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- `durable-machines/protocol` exports Effect schemas for `AnyEvent`, `JsonPatch`, `JournalEntry`, `ActorView`, `ObjectState`, `OutboxItem`, `MachineView`, `MachineCommit` and `MachineReset`, so clients can decode views, frames and `history` / `at` results instead of casting them. The types of the same names are derived from them; arrays stay mutable, and other fields are now `readonly` except on `JournalEntry`.
+- The inspector decodes the view, `xstate.commit` and `xstate.reset` frames, and `at` and `history` answers. It skips a frame that doesn't match and logs a warning. An object without `at` or `history` still falls back quietly; any other error is logged.
+
 ## 0.5.0
 
 - `operations`: an invoked actor can run as a `durability` operation, with its result read back after eviction. `idempotencyKey(input, objectId, { epoch })` is required: what the service sees, the same on every try. `epoch` changes on every `reset()`. Each try is its own operation (`<idempotencyKey>:<input.try>`), so the machine owns retries. Earlier tries' settled rows are deleted when a new try starts. `timeoutMs` doesn't count time in `hold` (the debugger clock; the timeout resumes with the time left); timeouts count against `retries` (default 1) and fail with `OperationTimeout`. Optional `retryable` (typed with `run`'s error), `concurrency` (an Effect semaphore, taken before the timeout starts) and `fallback: { value, when? }` (reads only; last result per idempotency key). `run` may return an Effect. `reset()` purges operations and last-known values and starts a new epoch.

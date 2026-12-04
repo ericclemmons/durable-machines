@@ -1,20 +1,7 @@
 import { Schema } from "effect";
 import { setup } from "xstate";
 import { standardSchemaValidator } from "xstate/validation";
-import { Address, Card, Item, OutboxFailed, std } from "./schema";
-
-const OrderContext = Schema.Struct({
-  orderId: Schema.String,
-  items: Schema.Array(Item),
-  address: Schema.NullOr(Address),
-  card: Schema.NullOr(Card),
-  /** How many times this order asked the Payment to charge it. */
-  attempts: Schema.Number,
-  chargeId: Schema.NullOr(Schema.String),
-  /** Why the last request was refused, or why the payment failed, for the shopper. */
-  notice: Schema.NullOr(Schema.String),
-});
-type OrderContext = typeof OrderContext.Type;
+import { Address, Card, Item, OrderContext, OutboxFailed, std } from "./schema";
 
 /** Messages an Order sends its Payment. Delivered through the durable outbox. */
 export type ToPayment =

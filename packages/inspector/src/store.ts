@@ -2,19 +2,27 @@ import { useAgent } from "agents/react";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { Schema } from "effect";
 import {
+  JournalEntry,
+  MachineCommit,
+  MachineReset,
+  MachineView,
+  ObjectState,
   SendResult,
   type AnyEvent,
   type ClockFrame,
   type ClockState,
-  type JournalEntry,
-  type MachineCommit,
-  type MachineReset,
-  type MachineView,
-  type ObjectState,
 } from "durable-machines/protocol";
 import { formatValue } from "./graph";
 
 const decodeSendResult = Schema.decodeUnknownSync(SendResult);
+const decodeState = Schema.decodeUnknownSync(Schema.NullOr(ObjectState));
+const decodeEntries = Schema.decodeUnknownSync(Schema.Array(JournalEntry));
+const decodeView = Schema.decodeUnknownSync(MachineView);
+const decodeFrame = Schema.decodeUnknownSync(Schema.Union([MachineCommit, MachineReset]));
+
+/** An object from before a callable existed answers that it has no such method. */
+const isMissingMethod = (error: unknown, method: string) =>
+  error instanceof Error && (error.message === `Method ${method} does not exist` || error.message === `Method ${method} is not callable`);
 
 // Every connected Durable Object's live view, keyed by "Class/name", so the
 // events panel and system map can read all of them.
@@ -79,13 +87,15 @@ export function snapshotAfter(key: string, seq: number): Snapshot | undefined {
   if (states.size > STATE_LIMIT && oldest !== undefined) states.delete(oldest);
   callOn(key, "at", [seq])
     .then((answer) => {
-      const state = answer as ObjectState | null;
+      const state = decodeState(answer);
       if (!state || !states.has(k)) return;
       states.set(k, state.root ? { root: state.root, children: state.children } : "absent");
       emit();
     })
-    // An object without `at` (an older version) keeps the journal's rebuilt state.
-    .catch(() => {});
+    .catch((error: unknown) => {
+      // An object without `at` (an older version) keeps the journal's rebuilt state.
+      if (!isMissingMethod(error, "at")) console.warn(`${key}: couldn't load the state after entry ${seq}`, error);
+    });
   return undefined;
 }
 
@@ -206,7 +216,14 @@ export async function loadOlder(limit = 100): Promise<number> {
     [...views].map(async ([key, view]) => {
       const [first] = view.journal;
       if (!first || first.seq <= 1 || !callers.has(key)) return 0;
-      const page = normalize((await callOn(key, "history", [{ before: first.seq, limit }]).catch(() => [])) as JournalEntry[]);
+      const page = normalize(
+        await callOn(key, "history", [{ before: first.seq, limit }])
+          .then(decodeEntries)
+          .catch((error: unknown) => {
+            if (!isMissingMethod(error, "history")) console.warn(`${key}: couldn't load older entries`, error);
+            return [];
+          }),
+      );
       const current = views.get(key);
       if (!current) return 0;
       const seen = new Set(current.journal.map((e) => e.seq));
@@ -249,18 +266,32 @@ export function useMachine(agent: string, name: string, onFrame?: (frame: { type
     onStateUpdate: (view) => {
       // An object nothing has created yet has no state; its first view arrives as a reset frame.
       if (!view) return;
+      let decoded: MachineView;
+      try {
+        decoded = decodeView(view);
+      } catch (error) {
+        console.warn(`${key}: ignored a view that doesn't match MachineView`, error);
+        return;
+      }
       console.info(`%c${key}%c connected · ${formatValue(view.root.value)}`, "color:#a1a1aa", "color:#34d399", view);
-      viewStore.set(key, view);
+      viewStore.set(key, decoded);
     },
     onMessage: (message: MessageEvent) => {
       if (typeof message.data !== "string") return;
-      const frame = parseFrame<MachineCommit | MachineReset | { type: string }>(message.data);
+      const frame = parseFrame(message.data);
       if (!frame) return;
       frames.count++;
       frames.bytes += message.data.length;
-      if (frame.type === "xstate.commit") viewStore.commit(key, frame as MachineCommit);
-      else if (frame.type === "xstate.reset") viewStore.set(key, (frame as MachineReset).view);
-      else onFrame?.(frame);
+      if (frame.type !== "xstate.commit" && frame.type !== "xstate.reset") return onFrame?.(frame);
+      let decoded: MachineCommit | MachineReset;
+      try {
+        decoded = decodeFrame(frame);
+      } catch (error) {
+        console.warn(`${key}: ignored a ${frame.type} frame that doesn't match its schema`, error);
+        return;
+      }
+      if (decoded.type === "xstate.commit") viewStore.commit(key, decoded);
+      else viewStore.set(key, decoded.view);
     },
   });
   const send = useCallback(

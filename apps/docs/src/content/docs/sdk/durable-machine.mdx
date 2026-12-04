@@ -71,6 +71,8 @@ Use them for anything that touches the outside world. A machine declares an acti
 | `reset()` | Throw the machine and its history away, and start it again from `input`. |
 | `use(capability)` | Add another [Lifecycle](https://developers.cloudflare.com/agents/) capability to the object. |
 
+`reset()` resets this object only. Objects it created, and the work they still have in flight, keep running and can still send it messages, until your app resets them too or `deleteWhenDone` retires them. Settled children keep their storage until `deleteWhenDone`, if set, deletes it.
+
 ## Durable operations
 
 An invoked promise restarts from scratch when its object is evicted. For calls to the outside world, list it under `operations` instead of `actors`: it runs as a [`durability`](https://github.com/avenceslau/durability) operation, which keeps running in the scheduler while the object is away, and the restored child reads its result back.

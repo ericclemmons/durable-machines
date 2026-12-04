@@ -282,6 +282,12 @@ from `durability_calls` directly: durability has no per-id delete, and `purgeBef
 abort other running operations. `reset()` purges all, deletes `xstate:last:*`, and writes a new
 random `xstate:epoch` (random, so it is new after `deleteAll()` too), passed to `idempotencyKey`.
 
+`operations` is an options object, not a `@durable` decorator on the object's methods, because
+the build doesn't lower decorators. With a test `@durableProbe async charge()` in the site's
+Worker, `cf build` (cf 1.0.0-rc.1, `@cloudflare/vite-plugin` 2.0.0-rc.1, Vite 8.3.8, target
+ES2023) emitted the decorator unchanged in `bundle/index.js`, with no decorator helpers. A
+decorator would need its own build transform, or workerd support (not tested).
+
 Limits:
 
 | Scope | Tool | Where |

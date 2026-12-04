@@ -1,34 +1,13 @@
 import { Schema } from "effect";
 import { setup } from "xstate";
 import { standardSchemaValidator } from "xstate/validation";
-import { Amount, OutboxFailed, std } from "./schema";
+import { AccountContext, Amount, type Entry, OutboxFailed, std } from "./schema";
 
 export const AccountInput = Schema.Struct({
   accountId: Schema.String,
   balance: Schema.Number,
   frozen: Schema.Boolean,
 });
-
-const Entry = Schema.Struct({
-  id: Schema.String,
-  kind: Schema.Literals(["deposit", "withdrawal", "sent", "received"]),
-  amount: Schema.Number,
-  counterparty: Schema.NullOr(Schema.String),
-  status: Schema.Literals(["done", "pending", "refunded"]),
-  at: Schema.Number,
-});
-type Entry = typeof Entry.Type;
-
-const AccountContext = Schema.Struct({
-  accountId: Schema.String,
-  balance: Schema.Number,
-  /** Money set aside for transfers that haven't settled, by transfer id. */
-  holds: Schema.Record(Schema.String, Schema.Number),
-  ledger: Schema.Array(Entry),
-  /** Why the last request was refused, for the owner. */
-  notice: Schema.NullOr(Schema.String),
-});
-type AccountContext = typeof AccountContext.Type;
 
 type ToTransfer = { transferId: string; event: { type: string; [key: string]: unknown } };
 

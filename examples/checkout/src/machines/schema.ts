@@ -23,6 +23,20 @@ export type Address = typeof Address.Type;
 export const Card = Schema.Literals(["4242", "0002", "0119"]);
 export type Card = typeof Card.Type;
 
+/** What an Order keeps. The app decodes it from the Order's view. */
+export const OrderContext = Schema.Struct({
+  orderId: Schema.String,
+  items: Schema.Array(Item),
+  address: Schema.NullOr(Address),
+  card: Schema.NullOr(Card),
+  /** How many times this order asked the Payment to charge it. */
+  attempts: Schema.Number,
+  chargeId: Schema.NullOr(Schema.String),
+  /** Why the last request was refused, or why the payment failed, for the shopper. */
+  notice: Schema.NullOr(Schema.String),
+});
+export type OrderContext = typeof OrderContext.Type;
+
 /** Sent back into a machine when one of its outbox messages can't be delivered. */
 export const OutboxFailed = Schema.Struct({
   target: Schema.String,

@@ -5,6 +5,41 @@ export const std = Schema.toStandardSchemaV1;
 /** Whole dollars. Keeps the demo's numbers readable. */
 export const Amount = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 }));
 
+export const Entry = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literals(["deposit", "withdrawal", "sent", "received"]),
+  amount: Schema.Number,
+  counterparty: Schema.NullOr(Schema.String),
+  status: Schema.Literals(["done", "pending", "refunded"]),
+  at: Schema.Number,
+});
+export type Entry = typeof Entry.Type;
+
+/** What an account keeps. The app decodes it from the account's view. */
+export const AccountContext = Schema.Struct({
+  accountId: Schema.String,
+  balance: Schema.Number,
+  /** Money set aside for transfers that haven't settled, by transfer id. */
+  holds: Schema.Record(Schema.String, Schema.Number),
+  ledger: Schema.Array(Entry),
+  /** Why the last request was refused, for the owner. */
+  notice: Schema.NullOr(Schema.String),
+});
+export type AccountContext = typeof AccountContext.Type;
+
+export const Waiting = Schema.Struct({ transferId: Schema.String, amount: Schema.Number });
+
+export const BankContext = Schema.Struct({
+  /** Transfers waiting to clear, oldest first. The first one is clearing. */
+  queue: Schema.Array(Waiting),
+  /** Accounts that visited, newest first, so visitors can pay each other. */
+  accounts: Schema.Array(Schema.String),
+  completed: Schema.Number,
+  refunded: Schema.Number,
+  volume: Schema.Number,
+});
+export type BankContext = typeof BankContext.Type;
+
 /** Sent back into a machine when one of its outbox messages can't be delivered. */
 export const OutboxFailed = Schema.Struct({
   target: Schema.String,

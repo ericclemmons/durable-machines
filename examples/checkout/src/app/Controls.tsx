@@ -1,12 +1,13 @@
 import { Badge, Banner, Button, Input, Select, Text } from "@cloudflare/kumo";
 import { ArrowCounterClockwiseIcon, ArrowsClockwiseIcon, ArrowUUpLeftIcon, CreditCardIcon, PlusIcon, ShoppingCartIcon, TrashIcon, WarningIcon, XIcon } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
+import { Schema } from "effect";
 import type { SendResult } from "durable-machines/protocol";
 import { formatValue, Notice, usePinned, useView, type NoticeValue } from "@durable-machines/inspector";
 import { totalOf } from "../machines/order";
-import { CATALOG, type Card, type Item } from "../machines/schema";
+import { CATALOG, OrderContext, type Card, type Item } from "../machines/schema";
 
-type OrderContext = { items: Item[]; notice: string | null; attempts: number };
+const decodeContext = Schema.decodeUnknownSync(OrderContext);
 
 const CARDS: Record<Card, string> = {
   "4242": "•••• 4242 · goes through",
@@ -35,7 +36,7 @@ export function Controls({ orderId, orders, onPick, onNew }: { orderId: string; 
   const past = usePinned() !== undefined;
   useEffect(() => setNotice(undefined), [orderId]);
 
-  const context = view?.root.context as OrderContext | undefined;
+  const context = view && decodeContext(view.root.context);
   const value = String(view?.root.value ?? "");
   const items = context?.items ?? [];
 
