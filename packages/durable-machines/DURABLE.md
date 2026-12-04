@@ -1,7 +1,7 @@
 # DurableMachine as the Durable Object host for `createDurable`
 
 Prototype. `DurableMachine` drives XState's experimental `xstate/durable`
-(`xstate@6.0.0-beta.3`) instead of `createActor` / `restoreActor`. The public API
+(`xstate@6.0.0-beta.8`) instead of `createActor` / `restoreActor`. The public API
 from `main` (`new DurableMachine(host, logic, options)`) is unchanged except for the
 `actor` getter (see [API](#api)).
 
