@@ -339,7 +339,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       }
       sql.exec("DELETE FROM cf_agents_jobs WHERE capability = 'xstate'");
     });
-    console.log(`DurableMachine: moved ${jobs.filter((j) => j.fn === "deliver").length} outbox messages from Lifecycle jobs`);
+    const moved = jobs.filter((job) => job.fn === "deliver").length;
+    if (moved) console.log(`DurableMachine: moved ${moved} outbox messages from Lifecycle jobs`);
   }
 
   /** Add another Lifecycle capability to the object. Call it before the object starts. */

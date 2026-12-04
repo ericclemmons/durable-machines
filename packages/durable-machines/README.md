@@ -50,6 +50,11 @@ await env.Transfer.getByName("t-42").send({ type: "transfer.cleared" });
 | `durable-machines/clock` | A debugger clock that holds messages until you step |
 | `durable-machines/graph` | Checks that a machine's diagram shows every transition, and reads the conditions on each one |
 
+## Upgrading to 0.3
+
+- **The machine owns `alarm()`.** Remove any `alarm()` method from your Durable Object class; the constructor throws if one is there. For scheduled work of your own, attach a `durability` helper with `{ context: this.ctx }`: it joins the machine's scheduler.
+- **Nothing to migrate by hand.** Outbox messages waiting as Lifecycle jobs move to the new `xstate_outbox` table on the object's first start and are delivered from there, once.
+
 ## Upgrading to 0.2
 
 - **The journal keeps 30 days.** Older entries are trimmed once a day. Keep more with `journal: { maxAgeMs }`, or move them to R2 with `journal: { cold: r2JournalStorage(bucket, ctx) }`.

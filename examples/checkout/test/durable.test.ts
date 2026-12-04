@@ -79,6 +79,33 @@ describe("crashes", () => {
     await abortAllDurableObjects();
     expect((await orderIn("crash-outbox", "confirmed")).root.value).toBe("confirmed");
   });
+
+  it("delivers an outbox message an older version left as a Lifecycle job", async () => {
+    const orderId = "lifecycle-job";
+    await setPace(orderId, 60_000, 0);
+    await checkout(orderId, "4242");
+    // Make the waiting message look like one 0.2 wrote: a Lifecycle `deliver` job, due now.
+    await runInDurableObject(env.Order.getByName(orderId), (_order: Order, state) => {
+      const { sql } = state.storage;
+      const [row] = sql.exec<{ id: string; delivery: string }>("SELECT id, delivery FROM xstate_outbox").toArray();
+      expect(row).toBeDefined();
+      sql.exec("DELETE FROM xstate_outbox");
+      // The columns this needs from agents' table; Lifecycle creates it only once a job is pushed.
+      sql.exec("CREATE TABLE IF NOT EXISTS cf_agents_jobs (id TEXT PRIMARY KEY, capability TEXT NOT NULL, fn TEXT NOT NULL, time INTEGER NOT NULL, payload TEXT)");
+      sql.exec("INSERT INTO cf_agents_jobs (id, capability, fn, time, payload) VALUES (?, 'xstate', 'deliver', ?, ?)", row!.id, Date.now(), row!.delivery);
+      sql.exec("INSERT INTO cf_agents_jobs (id, capability, fn, time) VALUES ('xstate-prune-journal', 'xstate', 'prune-journal', ?)", Date.now() + 86_400_000);
+    });
+    await abortAllDurableObjects();
+    const view = await orderIn(orderId, "confirmed");
+    expect(view.root.value).toBe("confirmed");
+    expect(view.journal.filter((e) => e.kind === "dead-letter")).toEqual([]);
+    await runInDurableObject(env.Order.getByName(orderId), (_order: Order, state) => {
+      expect(state.storage.sql.exec("SELECT count(*) AS n FROM cf_agents_jobs").one().n).toBe(0);
+      expect(state.storage.sql.exec("SELECT count(*) AS n FROM xstate_outbox").one().n).toBe(0);
+    });
+    // The Payment charged once.
+    expect((await viewOf(payments.getByName(orderId))).journal.filter((e) => e.event.type === "payment.charge")).toHaveLength(1);
+  });
 });
 
 describe("messages", () => {
