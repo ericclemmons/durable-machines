@@ -46,10 +46,13 @@ Use them for anything that touches the outside world. A machine declares an acti
 | `clientEvents` | `[]` | Event types WebSocket clients may send. By default, clients can only watch. |
 | `children` | `{}` | Machines this one spawns, by `src`, so clients can draw them. |
 | `createdBy` | none | `{ event, input: (event, name) => Input }`, in place of `input`, for objects another object creates. There is no machine until `event` arrives: its input comes from that event and is saved, and other events are rejected with "hasn't been created yet". `reset()` makes the object wait again. |
-| `journalSize` | `120` | How many recent events the object keeps for clients. |
-| `journalRetentionDays` | none | Delete events older than this many days from the object's journal table, once a day. By default every event is kept. |
+| `journal` | `{ maxAgeMs: 30 days }` | The [journal](/sdk/journal/)'s retention, and `cold` storage for entries past it, such as `r2JournalStorage(env.JOURNAL, ctx)`. Without `cold`, old entries are deleted. |
+| `journalSize` | `120` | How many recent events the object sends clients. Older ones stay in the journal. |
+| `journalRetentionDays` | none | Deprecated. Same as `journal: { maxAgeMs: days * 24 * 3600_000 }`. |
 | `pace` | `0` | Milliseconds to wait before each outgoing message, so people can watch it travel. |
 | `park` | none | Hands each outgoing message to a debugger clock, which can hold it until you step. |
+| `traceId` | a new UUID | `(event, name) => string \| undefined`. The trace an event from outside starts, when it has no envelope. The checkout uses the order id. See [Tracing](/sdk/journal/#tracing-across-objects). |
+| `wideEvents` | `true` | Log one structured line per journal entry for [Workers Logs](/sdk/journal/#searching-workers-logs). |
 
 ## Methods
 
@@ -59,6 +62,8 @@ Use them for anything that touches the outside world. A machine declares an acti
 | `deliver(binding, name, event)` | Send an event to the object `env[binding].getByName(name)`. Call it from an action. See [Messages](/sdk/messages/). |
 | `snapshot` | The machine's current snapshot. |
 | `view()` | Everything a client draws: the machine definitions, snapshots, recent events and pending messages. |
+| `history({ before?, limit? })` | Journal entries before `before` (a `seq`), oldest first. |
+| `history.at(seq)` | The object as it was right after entry `seq`, rebuilt from the [journal](/sdk/journal/). |
 | `reset()` | Throw the machine and its history away, and start it again from `input`. |
 | `use(capability)` | Add another [Lifecycle](https://developers.cloudflare.com/agents/) capability to the object. |
 
