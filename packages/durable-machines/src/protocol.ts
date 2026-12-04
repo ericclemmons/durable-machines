@@ -26,6 +26,12 @@ export type JournalEntry = {
   /** For outbox entries: the receiving Durable Object (`Class/name`). */
   target?: string;
   detail?: string;
+  /**
+   * For transitions: the top-level context keys the transition changed, with their old and new
+   * values (a missing side means the key wasn't there). Clients rebuild past contexts from these.
+   * Absent in entries written before it existed.
+   */
+  changes?: Record<string, { before?: unknown; after?: unknown }>;
 };
 
 export type ActorView = {

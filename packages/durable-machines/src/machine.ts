@@ -767,7 +767,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     // Only machines are journaled; invoked promises show up through their parent's done/error events.
     if (!("value" in (event.snapshot as object))) return;
     const actor = this.#nameOf(ref);
-    const previous = this.#lastSnapshot.get(ref.address) as { value?: unknown; status?: unknown } | undefined;
+    const previous = this.#lastSnapshot.get(ref.address) as { value?: unknown; status?: unknown; context?: unknown } | undefined;
     this.#lastSnapshot.set(ref.address, event.snapshot);
     const valueOf = (s: { value?: unknown; status?: unknown } | undefined) => (s ? (s.value ?? s.status) : null);
     // A timer firing journals the event it delivers (`xstate.after`, `xstate.timeout.state`).
@@ -776,13 +776,16 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     const type = journaled.type;
     const unhandled = previous === event.snapshot;
     if (type === "xstate.snapshot.actor" || (unhandled && type.startsWith("xstate."))) return;
+    const kind = this.#restoring && type === "xstate.init" ? "restored" : unhandled ? "unhandled" : "transition";
     const entry = this.#record({
-      kind: this.#restoring && type === "xstate.init" ? "restored" : unhandled ? "unhandled" : "transition",
+      kind,
       actor,
       event: journaled,
       from: valueOf(previous),
       to: valueOf(event.snapshot),
       source: event.sourceRef ? this.#nameOf(event.sourceRef) : (this.#source ?? "external"),
+      // Without the snapshot before it (a child's first move after a wake) there's nothing to compare.
+      ...(kind === "transition" && (previous || type === "xstate.init") ? { changes: contextChanges(previous?.context, (event.snapshot as { context?: unknown }).context) } : {}),
     });
     if (ref.address === this.#durable?.rootAddress) this.#anchor = entry;
     if (unhandled) this.#unhandled.set(event.event, entry);
@@ -1009,6 +1012,18 @@ type PersistedLike = {
   context?: Record<string, unknown>;
   children?: Record<string, { src?: string; snapshot?: PersistedLike }>;
 };
+
+/** The top-level context keys that differ, with their old and new values. A missing side means the key wasn't there. */
+function contextChanges(before: unknown, after: unknown): NonNullable<JournalEntry["changes"]> {
+  const a = toJSON((before ?? {}) as Record<string, unknown>);
+  const b = toJSON((after ?? {}) as Record<string, unknown>);
+  const changes: NonNullable<JournalEntry["changes"]> = {};
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (JSON.stringify(a[key]) === JSON.stringify(b[key])) continue;
+    changes[key] = { ...(key in a ? { before: a[key] } : {}), ...(key in b ? { after: b[key] } : {}) };
+  }
+  return changes;
+}
 
 function toJSON<T>(value: T): T {
   return JSON.parse(JSON.stringify(value ?? null)) as T;

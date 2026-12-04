@@ -164,7 +164,8 @@ export function useObjectState(owner: string, point: Point | undefined, extra?: 
   });
   const json = jsonOf(state, !point);
   // At an event of this object: the state just before it, to show what it changed.
-  const prior = pointEntry && state.exact ? snapshotBefore(owner, pointEntry.seq) : undefined;
+  const rebuilt = pointEntry && stateAt(owner, view, { owner, seq: pointEntry.seq - 1, at: pointEntry.at });
+  const prior = pointEntry && state.exact ? (snapshotBefore(owner, pointEntry.seq) ?? (rebuilt?.exact ? rebuilt : undefined)) : undefined;
   return { value: state.root.value, json, before: prior ? jsonOf(prior, false) : undefined, exact: state.exact, missing: false };
 }
 
