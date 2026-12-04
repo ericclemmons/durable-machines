@@ -10,7 +10,7 @@ const Command = Schema.Union([
   Schema.Struct({ type: Schema.Literal("ADD_ITEM"), sku: Schema.String }),
   Schema.Struct({ type: Schema.Literal("SUBMIT"), address: Address, card: Card }),
   Schema.Struct({ type: Schema.Literal("RETRY"), card: Card }),
-  Schema.Struct({ type: Schema.Literals(["EMPTY", "CHECKOUT", "CANCEL", "REFUND"]) }),
+  Schema.Struct({ type: Schema.Literals(["EMPTY", "CHECKOUT", "CANCEL", "REFUND", "CHECK_AGAIN"]) }),
 ]);
 type Command = typeof Command.Type;
 

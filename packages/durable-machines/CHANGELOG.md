@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- `operations`: an invoked actor can run as a `durability` operation, with its result read back after eviction. `idempotencyKey(input, objectId, { epoch })` is required: what the service sees, the same on every try. `epoch` changes on every `reset()`. Each try is its own operation (`<idempotencyKey>:<input.try>`), so the machine owns retries. Earlier tries' settled rows are deleted when a new try starts. `timeoutMs` doesn't count time in `hold` (the debugger clock; the timeout resumes with the time left); timeouts count against `retries` (default 1) and fail with `OperationTimeout`. Optional `retryable` (typed with `run`'s error), `concurrency` (an Effect semaphore, taken before the timeout starts) and `fallback: { value, when? }` (reads only; last result per idempotency key). `run` may return an Effect. `reset()` purges operations and last-known values and starts a new epoch.
+- The checkout's `chargeCard` and `refundCharge` are operations. Only `CardDeclined` declines. Any other error leaves the outcome unknown, so the Payment asks again with the same key, backing off from 2 s to 5 minutes. After 8 tries it waits in `unconfirmed` and tells the Order (`payment.pending`, Order state `unconfirmed`), whose `CHECK_AGAIN` has it ask once more. The pretend provider honours idempotency keys.
+
 ## 0.4.0
 
 - `deleteWhenDone` (`true` for 30 days, or `{ afterMs }`): once the root machine has been in a final state that long, an `expire` alarm runs `deleteAlarm()` and `deleteAll()` (any compatibility date) and leaves a tombstone key; when the object starts again, `durability` may recreate its empty tables. The object then rejects every message, so senders get `outbox.failed`, and runs no alarms; `reset()` starts it again. It waits while outbox messages are still going out. Off by default.

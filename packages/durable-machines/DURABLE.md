@@ -262,3 +262,36 @@ Missing:
 - Is a remote child worth it here? Spawned children work co-located. A remote
   child would need the address mapping, a completion API and per-child placement
   that `xstate/durable` does not have yet.
+
+## Operations and concurrency
+
+`operations` (in `operations.ts`) turns invoked actors into `durability` operations on the same
+scheduler, channel `durable-machines`. The provided actor registers `<idempotencyKey>:<try>`
+(a no-op when it exists, as after a restart) and waits for `getResult` to settle, woken by the
+operation's lifecycle events and every second. `run` returns an Effect or a Promise; attempts
+run with `Effect.runPromise(…, { signal })` inside the semaphore permit (if any), and the
+timeout (`OperationTimeoutError`) starts only once the permit is held, pauses during `hold` and
+resumes with the time left, and never restarts once the attempt has ended.
+The scheduler's own attempt timeout is an hour, so every timeout is ours and counts against
+`retries`. A failure past `retries` is a `NonRetryableError` subclass named after the error's
+`_tag`, so `getResult` keeps the tag and the machine handles it; two spare attempts cover attempts
+an eviction cut off.
+
+When a try registers, the settled rows of earlier tries of the same key (`<key>:<n>`) are deleted
+from `durability_calls` directly: durability has no per-id delete, and `purgeBefore` would also
+abort other running operations. `reset()` purges all, deletes `xstate:last:*`, and writes a new
+random `xstate:epoch` (random, so it is new after `deleteAll()` too), passed to `idempotencyKey`.
+
+Limits:
+
+| Scope | Tool | Where |
+| --- | --- | --- |
+| One object | `concurrency: n` on an operation: an Effect `Semaphore`, held around each attempt | `operations.ts` |
+| Many objects | A machine that owns the queue (the bank's `Bank`: `idle` / `clearing`, queue in context) | the machine |
+
+`DurabilitySemaphore` (experimental) was considered for limits across objects. It needs its own
+holder Durable Object, the Vite plugin's `exportName` injection and `@durability/transforms`, and
+it keeps the queue out of the machine, so the diagram couldn't show why a transfer waits. Use it
+when a limit has many permits and groups (say, per-account build concurrency), not for a
+one-at-a-time queue.
+

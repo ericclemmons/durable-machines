@@ -1,5 +1,5 @@
 import { Badge, Banner, Button, Input, Select, Text } from "@cloudflare/kumo";
-import { ArrowCounterClockwiseIcon, ArrowUUpLeftIcon, CreditCardIcon, PlusIcon, ShoppingCartIcon, TrashIcon, WarningIcon, XIcon } from "@phosphor-icons/react";
+import { ArrowCounterClockwiseIcon, ArrowsClockwiseIcon, ArrowUUpLeftIcon, CreditCardIcon, PlusIcon, ShoppingCartIcon, TrashIcon, WarningIcon, XIcon } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import type { SendResult } from "durable-machines/protocol";
 import { formatValue, Notice, useView, type NoticeValue } from "@durable-machines/inspector";
@@ -118,6 +118,9 @@ export function Controls({ orderId, orders, onPick, onNew }: { orderId: string; 
         </Button>
         <Button size="sm" variant="secondary" icon={XIcon} disabled={!can("declined")} onClick={() => void run({ type: "CANCEL" })}>
           Cancel
+        </Button>
+        <Button size="sm" variant="secondary" icon={ArrowsClockwiseIcon} disabled={!can("unconfirmed")} onClick={() => void run({ type: "CHECK_AGAIN" })}>
+          Check again
         </Button>
         <Button size="sm" variant="secondary-destructive" icon={ArrowUUpLeftIcon} disabled={!can("confirmed")} onClick={() => void run({ type: "REFUND" })}>
           Refund

@@ -13,6 +13,7 @@ import {
   type DeadLetterDetail,
   type EventFromLogic,
   type InputFrom,
+  type OutputFrom,
   type SnapshotFrom,
   type StateMachine,
   type TimerKey,
@@ -21,6 +22,7 @@ import { createDurable, type DurableCheckpoint, type DurableExecution, type Dura
 import { callDurableObject, restartIfNameless } from "./do-call.ts";
 import { formatCoverage, graphCoverage } from "./graph-coverage.ts";
 import { diff } from "./json-patch.ts";
+import { MachineOperations, type AnyOperation, type Operation } from "./operations.ts";
 import { DAY_MS, EMPTY_DOC, forClients, Journal, wideEvent, type JournalDoc, type JournalHead, type JournalOptions } from "./journal.ts";
 import type {
   ActorView,
@@ -150,6 +152,11 @@ export type DurableMachineOptions<TLogic extends AnyStateMachine> = Implementati
      * state this long, so finished objects stop costing storage. `true` means 30 days. Off by default.
      */
     deleteWhenDone?: boolean | { afterMs: number };
+    /**
+     * Invoked actors that run as `durability` operations: timeouts, retries, a result that is
+     * read back after eviction, and an optional fallback. Keyed like `actors`. See `Operation`.
+     */
+    operations?: { [K in keyof ActorsOf<TLogic>]?: Operation<InputFrom<ActorsOf<TLogic>[K]>, OutputFrom<ActorsOf<TLogic>[K]>, any> };
   };
 
 /**
@@ -215,6 +222,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   #wakeAt: number | undefined;
   #deliverAt: number | undefined;
   #expireAt: number | undefined;
+  readonly #operations: MachineOperations | undefined;
   /** Set when `deleteWhenDone` deleted this object; it rejects everything until `reset()`. */
   #deletedAt: number | undefined;
   /** Outbox rows a `deliver` run is working on now. */
@@ -274,10 +282,14 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   constructor(host: DurableObject<object>, logic: TLogic, options: DurableMachineOptions<TLogic> = {} as DurableMachineOptions<TLogic>) {
     super("xstate");
     if (options.input && options.createdBy) throw new Error("Pass either input or createdBy, not both");
-    const { actions, actors, guards, delays } = options as { actions?: unknown; actors?: unknown; guards?: unknown; delays?: unknown };
+    const { env, ctx } = host as unknown as { env: Record<string, unknown>; ctx: DurableObjectState };
+    const specs = options.operations as Record<string, AnyOperation> | undefined;
+    const operations = specs && Object.keys(specs).length ? new MachineOperations(ctx, specs, () => this.lifecycle.name, (to, eventType) => this.hold(to, eventType)) : undefined;
+    this.#operations = operations;
+    const { actions, guards, delays } = options as { actions?: unknown; guards?: unknown; delays?: unknown };
+    const actors = operations || options.actors ? { ...options.actors, ...operations?.actors() } : undefined;
     this.#options = options;
     this.#logic = (actions || actors || guards || delays ? logic.provide({ actions, actors, guards, delays } as never) : logic) as TLogic;
-    const { env, ctx } = host as unknown as { env: Record<string, unknown>; ctx: DurableObjectState };
     this.#env = env;
     this.#ctx = ctx;
     const days = options.journalRetentionDays;
@@ -644,6 +656,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       kv.delete(DELETED_KEY);
       this.#deletedAt = undefined;
       await this.#log.clear();
+      await this.#operations?.reset();
       this.#wakeAt = undefined;
       // A finished machine set `expire`. A new run sets it again when it is done.
       await this.#alarms.expire.cancel();
