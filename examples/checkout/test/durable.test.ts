@@ -208,10 +208,11 @@ describe("messages", () => {
       const deliverDue = (order.machine as unknown as Record<symbol, () => Promise<void>>)[Symbol.for("durable-machines.deliverDue")]!.bind(order.machine);
       const hung = deliverDue();
       await scheduler.wait(50);
-      // The second run finds only the hung row, overdue since 1970.
+      // The second run finds only the hung row, overdue since 1970. It leaves the alarm to the
+      // hung run, which sets it when it finishes.
       await deliverDue();
-      const [alarm] = sql.exec<{ scheduled_at: number }>("SELECT scheduled_at FROM durability_alarms WHERE name LIKE '%deliver%'").toArray();
-      expect(alarm!.scheduled_at).toBeGreaterThan(Date.now());
+      const past = sql.exec("SELECT scheduled_at FROM durability_alarms WHERE name LIKE '%deliver%' AND scheduled_at <= ?", Date.now()).toArray();
+      expect(past).toEqual([]);
       await hung;
     });
     expect((await orderIn(orderId, "confirmed")).root.value).toBe("confirmed");

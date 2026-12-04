@@ -106,7 +106,7 @@ of a `DurabilityAlarms` do the work:
 | Alarm | Runs | Replaces |
 | --- | --- | --- |
 | `wake` | Due timers, and the 10 s resume while an invoked promise or callback runs | Lifecycle job `xstate-wake` |
-| `deliver` | Every due `xstate_outbox` row, then sets itself for the next one | Lifecycle jobs `fn: "deliver"` |
+| `deliver` | Every due `xstate_outbox` row, then sets itself for the next one not in flight (the run sending a row sets the alarm when it finishes) | Lifecycle jobs `fn: "deliver"` |
 | `prune` | `log.trim()`, daily (`every(DAY_MS)`, kept scheduled with `raiseActivity`) | Lifecycle job `xstate-prune-journal` |
 | `expire` | With `deleteWhenDone`: once the root has been done long enough (from `xstate:done-at`) and the outbox is empty (else again in 10 min), `deleteAlarm()`, `deleteAll()`, a `xstate:deleted` tombstone, `sync()`, then `ctx.abort(reason, { retryAlarm: false })` before the scheduler writes again. A tombstoned object skips `onStart`, rejects sends and runs no alarms until `reset()` | (new) |
 
