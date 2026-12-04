@@ -3,7 +3,7 @@ import { ArrowDownIcon, ArrowUpIcon, PaperPlaneTiltIcon, SnowflakeIcon } from "@
 import { useState } from "react";
 import { Schema } from "effect";
 import type { SendResult } from "durable-machines/protocol";
-import { formatValue, Notice, useView, type NoticeValue } from "@durable-machines/inspector";
+import { formatValue, Notice, usePinned, useView, type NoticeValue } from "@durable-machines/inspector";
 import { AccountContext, BankContext } from "../machines/schema";
 
 const decodeAccount = Schema.decodeUnknownSync(AccountContext);
@@ -25,6 +25,9 @@ export function You({ accountId }: { accountId: string }) {
   const [amount, setAmount] = useState(AMOUNTS[0]!);
   const [notice, setNotice] = useState<NoticeValue>();
   const [busy, setBusy] = useState(false);
+  // Viewing an earlier event: the balance shows the past, so the commands act only on the live account.
+  const past = usePinned() !== undefined;
+  const off = busy || past;
 
   const context = view && decodeAccount(view.root.context);
   const frozen = view?.root.value === "frozen";
@@ -64,18 +67,23 @@ export function You({ accountId }: { accountId: string }) {
         </span>
       </div>
       {context?.notice && <Notice value={{ ok: false, text: context.notice }} />}
+      {past && (
+        <Text size="xs" variant="secondary">
+          Viewing an earlier event. Go back to live to act.
+        </Text>
+      )}
       <div className="flex flex-wrap gap-1.5">
-        <Button size="sm" variant="secondary" icon={ArrowDownIcon} disabled={busy} onClick={() => void run({ action: "deposit", amount: 25 }, "Deposit $25")}>
+        <Button size="sm" variant="secondary" icon={ArrowDownIcon} disabled={off} onClick={() => void run({ action: "deposit", amount: 25 }, "Deposit $25")}>
           Deposit $25
         </Button>
-        <Button size="sm" variant="secondary" icon={ArrowUpIcon} disabled={busy} onClick={() => void run({ action: "withdraw", amount: 10 }, "Withdraw $10")}>
+        <Button size="sm" variant="secondary" icon={ArrowUpIcon} disabled={off} onClick={() => void run({ action: "withdraw", amount: 10 }, "Withdraw $10")}>
           Withdraw $10
         </Button>
         <Button
           size="sm"
           variant={frozen ? "primary" : "secondary"}
           icon={SnowflakeIcon}
-          disabled={busy}
+          disabled={off}
           onClick={() => void run({ action: frozen ? "unfreeze" : "freeze" }, frozen ? "Unfreeze" : "Freeze")}
         >
           {frozen ? "Unfreeze" : "Freeze"}
@@ -98,7 +106,7 @@ export function You({ accountId }: { accountId: string }) {
             </Select.Option>
           ))}
         </Select>
-        <Button size="sm" variant="primary" icon={PaperPlaneTiltIcon} disabled={busy} onClick={send}>
+        <Button size="sm" variant="primary" icon={PaperPlaneTiltIcon} disabled={off} onClick={send}>
           Send
         </Button>
       </div>

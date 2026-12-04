@@ -3,7 +3,7 @@ import { ArrowCounterClockwiseIcon, ArrowsClockwiseIcon, ArrowUUpLeftIcon, Credi
 import { useEffect, useState } from "react";
 import { Schema } from "effect";
 import type { SendResult } from "durable-machines/protocol";
-import { formatValue, Notice, useView, type NoticeValue } from "@durable-machines/inspector";
+import { formatValue, Notice, usePinned, useView, type NoticeValue } from "@durable-machines/inspector";
 import { totalOf } from "../machines/order";
 import { CATALOG, OrderContext, type Card, type Item } from "../machines/schema";
 
@@ -32,6 +32,8 @@ export function Controls({ orderId, orders, onPick, onNew }: { orderId: string; 
   const [card, setCard] = useState<Card>("4242");
   const [notice, setNotice] = useState<NoticeValue>();
   const [busy, setBusy] = useState(false);
+  // Viewing an earlier event: the controls show the past, so they act only on the live order.
+  const past = usePinned() !== undefined;
   useEffect(() => setNotice(undefined), [orderId]);
 
   const context = view && decodeContext(view.root.context);
@@ -49,7 +51,7 @@ export function Controls({ orderId, orders, onPick, onNew }: { orderId: string; 
       setBusy(false);
     }
   };
-  const can = (...states: string[]) => !busy && states.includes(value);
+  const can = (...states: string[]) => !busy && !past && states.includes(value);
 
   return (
     <footer className="grid gap-2.5 border-t border-kumo-line bg-kumo-elevated p-3">
@@ -78,6 +80,11 @@ export function Controls({ orderId, orders, onPick, onNew }: { orderId: string; 
         </span>
       </div>
       {context?.notice && <Banner size="sm" variant="error" icon={<WarningIcon />} description={context.notice} />}
+      {past && (
+        <Text size="xs" variant="secondary">
+          Viewing an earlier event. Go back to live to act.
+        </Text>
+      )}
       <div className="flex flex-wrap gap-1.5">
         {Object.values(CATALOG).map((item) => (
           <Button key={item.sku} size="sm" variant="secondary" icon={PlusIcon} disabled={!can("idle", "cart")} onClick={() => void run({ type: "ADD_ITEM", sku: item.sku })}>
