@@ -29,13 +29,24 @@ const newOrder = async () => {
   return decodeOrder(await response.json()).orderId;
 };
 
-/** Your orders, newest first, kept in this browser. */
+/** Your orders, newest first, kept in this browser. The one you picked is in the URL (`?order=`). */
 function useOrders() {
-  const [orders, setOrders] = useState<string[]>(() => [...Option.getOrElse(decodeSaved(localStorage.getItem("checkout:orders") ?? "[]"), () => [])]);
-  const [current, setCurrent] = useState<string | undefined>(orders[0]);
+  const [linked] = useState(() => new URL(location.href).searchParams.get("order") || undefined);
+  const [orders, setOrders] = useState<string[]>(() => {
+    const saved: ReadonlyArray<string> = Option.getOrElse(decodeSaved(localStorage.getItem("checkout:orders") ?? "[]"), () => []);
+    return linked && !saved.includes(linked) ? [linked, ...saved].slice(0, KEEP) : [...saved];
+  });
+  const [current, setCurrent] = useState<string | undefined>(linked ?? orders[0]);
   const [error, setError] = useState<string>();
   const started = useRef(false);
   useEffect(() => localStorage.setItem("checkout:orders", JSON.stringify(orders)), [orders]);
+  // So a reload or a shared link opens the same order.
+  useEffect(() => {
+    if (!current) return;
+    const url = new URL(location.href);
+    url.searchParams.set("order", current);
+    history.replaceState(null, "", url);
+  }, [current]);
   // What you were looking at belongs to the last order.
   const pick = (orderId: string) => {
     setPinned(undefined);
