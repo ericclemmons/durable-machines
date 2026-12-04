@@ -42,6 +42,8 @@ import type {
 const STORAGE_KEY = "xstate:actor";
 const INPUT_KEY = "xstate:input";
 const CLOCK_KEY = "xstate:clock";
+/** When the root machine reached a final state, for `deleteWhenDone`. */
+const DONE_KEY = "xstate:done-at";
 const OUTBOX_TABLE = "xstate_outbox";
 // A parked outbox message waits this far out until the clock releases it.
 const PARKED_FOR = 365 * DAY_MS;
@@ -137,6 +139,11 @@ export type DurableMachineOptions<TLogic extends AnyStateMachine> = Implementati
     pace?: number;
     /** The debugger clock. While it is paused, hops park there until released. */
     park?: (request: ParkRequest) => Promise<ParkResult>;
+    /**
+     * Delete the object's storage (`storage.deleteAll()`) once the machine has been in a final
+     * state this long, so finished objects stop costing storage. `true` means 30 days. Off by default.
+     */
+    deleteWhenDone?: boolean | { afterMs: number };
   };
 
 /**
@@ -201,10 +208,11 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   /** When the `wake` and `deliver` alarms are set for. In memory only: every start arms both again. */
   #wakeAt: number | undefined;
   #deliverAt: number | undefined;
+  #expireAt: number | undefined;
   /** Outbox rows the next save deletes, with the turn that gave them up. */
   #dropped = new Set<string>();
   readonly #ctx: DurableObjectState;
-  readonly #alarms: DurabilityAlarms<"wake" | "deliver" | "prune", "on">;
+  readonly #alarms: DurabilityAlarms<"wake" | "deliver" | "prune" | "expire", "on">;
   #restoring = false;
   #sentSeq = 0;
   #prints = new Map<string, string>();
@@ -277,11 +285,12 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
         prune: every(DAY_MS, async () => {
           await this.#log.trim();
         }),
+        expire: () => this.#expire(),
       },
       // The handlers keep going until their work is done; a timeout only means a slow receiver.
       retries: { maxAttempts: 10 },
       attemptTimeoutMs: 60_000,
-      methods: { wake: { retryTimeouts: true }, deliver: { retryTimeouts: true }, prune: { retryTimeouts: true } },
+      methods: { wake: { retryTimeouts: true }, deliver: { retryTimeouts: true }, prune: { retryTimeouts: true }, expire: { retryTimeouts: true } },
     });
     // One library owns the alarm. Lifecycle installs only the handlers the object doesn't have,
     // so it never sees an alarm and never sets one: this machine pushes no Lifecycle jobs.
@@ -614,6 +623,41 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     throw new Error("Machine state is read-only. Send an event instead.");
   }
 
+  /** How long a finished machine is kept, from `deleteWhenDone`. */
+  get #keepDone(): number | undefined {
+    const option = this.#options.deleteWhenDone;
+    return option === true ? 30 * DAY_MS : option ? option.afterMs : undefined;
+  }
+
+  /** Inside the save's transaction: once the root is done, set the `expire` alarm from when it got there. */
+  async #armExpire(state: { status?: string }) {
+    const keep = this.#keepDone;
+    if (keep === undefined || state.status !== "done") return;
+    const { kv } = this.lifecycle.storage;
+    const doneAt = kv.get<number>(DONE_KEY) ?? Date.now();
+    kv.put(DONE_KEY, doneAt);
+    if (this.#expireAt === doneAt + keep) return;
+    this.#expireAt = doneAt + keep;
+    await this.#alarms.expire(this.#expireAt);
+  }
+
+  /** The `expire` alarm. A machine still done when it fires has its storage deleted. */
+  async #expire() {
+    await this.start();
+    await this.lifecycle.ready();
+    const keep = this.#keepDone;
+    const doneAt = this.lifecycle.storage.kv.get<number>(DONE_KEY);
+    if (keep === undefined || doneAt === undefined || (this.#state as { status?: string } | undefined)?.status !== "done" || doneAt + keep > Date.now()) return;
+    // Empty storage, alarm included, so the object stops existing. Then abort at once, before the
+    // scheduler records this run: memory still holds the finished machine, and any write now
+    // would bring storage back. A later request finds the object new.
+    await this.#exclusive(async () => {
+      await this.#ctx.storage.deleteAll();
+      console.log(`DurableMachine: deleted ${this.#self}, done since ${new Date(doneAt).toISOString()}`);
+      this.#ctx.abort("deleteWhenDone");
+    });
+  }
+
   /** The `wake` alarm: fire the timers that are due. Each fires in the trace that set it. */
   async #wake() {
     await this.start();
@@ -839,6 +883,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     // What the alarms are set for isn't known after a start or a failed save: the next save sets them again.
     this.#wakeAt = undefined;
     this.#deliverAt = undefined;
+    this.#expireAt = undefined;
     this.#dropped.clear();
     this.#journal = await this.#log.recent(this.#options.journalSize ?? 120);
     this.#fresh = [];
@@ -1086,6 +1131,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
         if (entries.length) head = await this.#log.append(entries, this.#doc);
         await this.#armWake(checkpoint);
         await this.#armDeliver();
+        await this.#armExpire(state);
       });
     } catch (error) {
       this.#log.reload();

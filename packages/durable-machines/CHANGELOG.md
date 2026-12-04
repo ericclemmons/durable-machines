@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- `deleteWhenDone` (`true` for 30 days, or `{ afterMs }`): once the root machine has been in a final state that long, an `expire` alarm deletes the object's storage with `storage.deleteAll()`, so it stops existing. Off by default.
+- `durable-machines/versions`: `lockOf(machines)` records every non-final state per machine `version`; `checkStates(machines, lock)` fails when a state saved objects may rest in is gone without a new `version` and a `migrate`. The examples run it in `pnpm check`.
+
 ## 0.3.0
 
 - `durability` owns the object's alarm. Timers, outbox deliveries and the daily journal trim run as `durability` named alarms (`wake`, `deliver`, `prune`) instead of agents Lifecycle jobs. Lifecycle still starts the object and serves its WebSockets.

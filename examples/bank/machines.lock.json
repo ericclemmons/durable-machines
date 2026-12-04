@@ -1,0 +1,28 @@
+{
+  "account": {
+    "version": "1",
+    "states": [
+      "active",
+      "frozen",
+      "opening"
+    ]
+  },
+  "transfer": {
+    "version": "1",
+    "states": [
+      "clearing",
+      "crediting",
+      "refunding",
+      "requested",
+      "review",
+      "settling"
+    ]
+  },
+  "bank": {
+    "version": "1",
+    "states": [
+      "clearing",
+      "idle"
+    ]
+  }
+}

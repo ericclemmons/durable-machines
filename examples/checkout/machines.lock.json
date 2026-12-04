@@ -1,0 +1,24 @@
+{
+  "order": {
+    "version": "1",
+    "states": [
+      "address",
+      "cart",
+      "confirmed",
+      "declined",
+      "idle",
+      "payment"
+    ]
+  },
+  "payment": {
+    "version": "1",
+    "states": [
+      "charged",
+      "charging",
+      "declined",
+      "idle",
+      "refunding",
+      "retrying"
+    ]
+  }
+}

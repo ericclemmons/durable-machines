@@ -1,6 +1,6 @@
 {
   "name": "durable-machines",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "XState machines in Durable Objects that you can watch live.",
   "license": "MIT",
   "homepage": "https://durable-machines.ericclemmons.workers.dev/",
@@ -24,6 +24,7 @@
     "./protocol": "./src/protocol.ts",
     "./clock": "./src/clock.ts",
     "./graph": "./src/graph-coverage.ts",
+    "./versions": "./src/versions.ts",
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -45,6 +46,10 @@
       "./graph": {
         "types": "./dist/graph-coverage.d.ts",
         "default": "./dist/graph-coverage.js"
+      },
+      "./versions": {
+        "types": "./dist/versions.d.ts",
+        "default": "./dist/versions.js"
       },
       "./package.json": "./package.json"
     }

@@ -47,6 +47,7 @@ Use them for anything that touches the outside world. A machine declares an acti
 | --- | --- | --- |
 | `clientEvents` | `[]` | Event types WebSocket clients may send. By default, clients can only watch. |
 | `children` | `{}` | Machines this one spawns, by `src`, so clients can draw them. |
+| `deleteWhenDone` | off | `true` or `{ afterMs }`. Once the root machine is in a final state this long (30 days for `true`), the object deletes its storage with `storage.deleteAll()`, alarm included, so it stops existing. A later request finds it new. The checkout's orders and the bank's transfers use it. |
 | `createdBy` | none | `{ event, input: (event, name) => Input }`, in place of `input`, for objects another object creates. There is no machine until `event` arrives: its input comes from that event and is saved, and other events are rejected with "hasn't been created yet". `reset()` makes the object wait again. |
 | `journal` | `{ maxAgeMs: 30 days }` | The [journal](/sdk/journal/)'s retention, and `cold` storage for entries past it, such as `r2JournalStorage(env.JOURNAL, ctx)`. Without `cold`, old entries are deleted. |
 | `journalSize` | `120` | How many recent events the object sends clients. Older ones stay in the journal. |
@@ -68,6 +69,27 @@ Use them for anything that touches the outside world. A machine declares an acti
 | `history.at(seq)` | The object as it was right after entry `seq`, rebuilt from the [journal](/sdk/journal/). |
 | `reset()` | Throw the machine and its history away, and start it again from `input`. |
 | `use(capability)` | Add another [Lifecycle](https://developers.cloudflare.com/agents/) capability to the object. |
+
+## Changing a machine
+
+Saved objects restore into the machine you deploy next. XState checks that: a snapshot whose machine `version` differs is passed to the machine's `migrate(snapshot, fromVersion)`, and restoring fails without one, or when the snapshot is in a state that no longer exists.
+
+So when you remove or rename a state an object could be resting in, set a new `version` and write a `migrate` that moves those objects. Final states don't count: an object there has nothing left to run.
+
+`durable-machines/versions` checks this before you deploy. Commit a `machines.lock.json` with each deploy, and run the check in CI:
+
+```ts
+import { checkStates, lockOf } from "durable-machines/versions";
+
+// After a deploy: record what saved objects may be resting in.
+writeFileSync("machines.lock.json", JSON.stringify(lockOf([orderMachine, paymentMachine]), null, 2));
+
+// Before the next one: one line per problem, such as
+// `order: "shipping" removed, but the version is still 1.`
+const problems = checkStates([orderMachine, paymentMachine], JSON.parse(readFileSync("machines.lock.json", "utf8")));
+```
+
+The examples run it in `pnpm check` (`scripts/check-versions.ts`; `pnpm check:versions --write` updates the lock).
 
 ## Why an RPC method?
 

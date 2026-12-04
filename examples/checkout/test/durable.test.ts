@@ -194,3 +194,25 @@ describe("messages", () => {
     expect(settled.root.context.notice).toMatch(/^Couldn't reach Payment\/late-failure: Gave up: connection reset/);
   });
 });
+
+describe("retention", () => {
+  it("deletes a refunded order's storage once it has been done long enough", async () => {
+    const orderId = "retention";
+    await setPace(orderId, 0, 0);
+    await checkout(orderId, "4242");
+    await orderIn(orderId, "confirmed");
+    await post(orderId, { type: "REFUND" });
+    const done = await orderIn(orderId, "refund");
+    expect(done.root.status).toBe("done");
+    const doneAt = await runInDurableObject(env.Order.getByName(orderId), (_order: Order, state) => state.storage.kv.get<number>("xstate:done-at"));
+    expect(doneAt).toBeTypeOf("number");
+    // Pretend it finished 31 days ago. The next start sets the `expire` alarm, now overdue.
+    await runInDurableObject(env.Order.getByName(orderId), (_order: Order, state) => state.storage.kv.put("xstate:done-at", Date.now() - 31 * 86_400_000));
+    await abortAllDurableObjects();
+    await viewOf(env.Order.getByName(orderId));
+    // Deleted, then started again on the next read: a new order, as if it never existed.
+    const fresh = await orderIn(orderId, "idle");
+    expect(fresh.root.value).toBe("idle");
+    expect(fresh.journal.filter((e) => e.event.type === "REFUND")).toEqual([]);
+  });
+});
