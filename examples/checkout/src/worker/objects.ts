@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { createAsyncLogic, type EventFromLogic } from "xstate";
+import { Data, Effect, Exit } from "effect";
+import type { EventFromLogic } from "xstate";
 import { DurableMachine } from "durable-machines";
 import type { Envelope } from "durable-machines/protocol";
 import { orderMachine } from "../machines/order";
@@ -11,14 +12,33 @@ const PACE = 700;
 /** How long the pretend payment provider takes to answer. */
 const PROVIDER_MS = 1_200;
 
-/** A stand-in for a payment provider's API, with its test cards. */
-async function provider(call: "charge" | "refund", card?: Card, tries = 0) {
-  await scheduler.wait(PROVIDER_MS);
-  if (card === "0002") throw new Error("Card declined by the bank");
-  // The flaky card times out on its first call, then goes through.
-  if (card === "0119" && tries === 0) throw new Error(`${TIMEOUT}: no answer in time`);
-  return `${call === "charge" ? "ch" : "re"}_${crypto.randomUUID().slice(0, 8)}`;
-}
+class CardDeclined extends Data.TaggedError("CardDeclined")<{ message: string }> {}
+class ProviderTimeout extends Data.TaggedError("ProviderTimeout")<{ message: string }> {}
+
+/**
+ * A stand-in for a payment provider's API, with its test cards. Like a real provider, it keeps
+ * the outcome of each idempotency key and answers a repeat with it, so a repeat never charges again.
+ */
+const provider = {
+  outcomes: new Map<string, Exit.Exit<string, CardDeclined>>(),
+
+  charge(idempotencyKey: string, card: Card) {
+    const { outcomes } = provider;
+    return Effect.gen(function* () {
+      const known = outcomes.get(idempotencyKey);
+      if (known) return yield* known;
+      yield* Effect.sleep(PROVIDER_MS);
+      const outcome: Exit.Exit<string, CardDeclined> =
+        card === "0002" ? Exit.fail(new CardDeclined({ message: "Card declined by the bank" })) : Exit.succeed(`ch_${crypto.randomUUID().slice(0, 8)}`);
+      outcomes.set(idempotencyKey, outcome);
+      // The flaky card is charged, but the answer is lost the first time. The retry gets the same charge.
+      if (card === "0119") return yield* new ProviderTimeout({ message: `${TIMEOUT}: no answer in time` });
+      return yield* outcome;
+    });
+  },
+
+  refund: () => Effect.as(Effect.sleep(PROVIDER_MS), `re_${crypto.randomUUID().slice(0, 8)}`),
+};
 
 /** One per checkout. Visitors only watch it over WebSocket; commands go through the Worker. */
 export class Order extends DurableObject<Env> {
@@ -46,19 +66,27 @@ export class Payment extends DurableObject<Env> {
   // Annotated: the actors read this.machine, which would make the type circular.
   readonly machine: DurableMachine<typeof paymentMachine> = new DurableMachine(this, paymentMachine, {
     input: (orderId) => ({ orderId }),
-    actors: {
-      chargeCard: createAsyncLogic({
-        run: async ({ input }: { input: { orderId: string; amount: number; card: Card; attempt: number; tries: number } }) => {
-          await this.machine.hold("provider", "charge card");
-          return { chargeId: await provider("charge", input.card, input.tries) };
-        },
-      }),
-      refundCharge: createAsyncLogic({
-        run: async ({ input: _ }: { input: { chargeId: string } }) => {
-          await this.machine.hold("provider", "refund");
-          return { refundId: await provider("refund") };
-        },
-      }),
+    operations: {
+      // A durable operation per try (`chargeCard:<orderId>:<attempt>:<try>`), so a restarted
+      // Payment reads its try's result back. The provider gets one key per attempt: the same on
+      // every try, so a try that timed out after the money was taken isn't charged twice. An
+      // attempt is a new charge, maybe with another card, so it gets its own key.
+      chargeCard: {
+        idempotencyKey: (input, orderId) => `chargeCard:${orderId}:${input.attempt}`,
+        timeoutMs: 30_000,
+        run: ({ input, idempotencyKey }) =>
+          Effect.promise(() => this.machine.hold("provider", "charge card")).pipe(
+            Effect.andThen(provider.charge(idempotencyKey, input.card)),
+            Effect.map((chargeId) => ({ chargeId })),
+          ),
+      },
+      refundCharge: {
+        run: () =>
+          Effect.promise(() => this.machine.hold("provider", "refund")).pipe(
+            Effect.andThen(provider.refund()),
+            Effect.map((refundId) => ({ refundId })),
+          ),
+      },
     },
     actions: { toOrder: ({ orderId, event }) => this.machine.deliver("Order", orderId, event) },
     pace: PACE,

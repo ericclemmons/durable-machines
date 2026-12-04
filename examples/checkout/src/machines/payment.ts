@@ -16,7 +16,8 @@ const PaymentContext = Schema.Struct({
 });
 type PaymentContext = typeof PaymentContext.Type;
 
-type ChargeInput = { orderId: string; amount: number; card: Card; attempt: number; tries: number };
+/** `try` counts provider calls within this attempt: each try is its own durable operation. */
+type ChargeInput = { orderId: string; amount: number; card: Card; attempt: number; try: number };
 
 /** Charges a card at the payment provider. The Payment Durable Object provides the real call. */
 export const chargeCard = createAsyncLogic<{ chargeId: string }, ChargeInput>({
@@ -41,7 +42,7 @@ const chargeInput = (context: PaymentContext): ChargeInput => ({
   amount: context.amount,
   card: context.card ?? "4242",
   attempt: context.attempt,
-  tries: context.tries,
+  try: context.tries,
 });
 
 const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
