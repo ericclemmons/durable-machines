@@ -1,11 +1,23 @@
 import { Badge, Banner, Button, Input, Select, Text } from "@cloudflare/kumo";
-import { ArrowCounterClockwiseIcon, ArrowsClockwiseIcon, ArrowUUpLeftIcon, CreditCardIcon, PlusIcon, ShoppingCartIcon, TrashIcon, WarningIcon, XIcon } from "@phosphor-icons/react";
+import {
+  ArrowCounterClockwiseIcon,
+  ArrowsClockwiseIcon,
+  ArrowUUpLeftIcon,
+  CreditCardIcon,
+  LightningIcon,
+  PlusIcon,
+  ShoppingCartIcon,
+  TrashIcon,
+  WarningIcon,
+  XIcon,
+} from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { Schema } from "effect";
-import type { SendResult } from "durable-machines/protocol";
 import { formatValue, Notice, usePinned, useView, type NoticeValue } from "@durable-machines/inspector";
 import { totalOf } from "../machines/order";
-import { CATALOG, OrderContext, type Card, type Item } from "../machines/schema";
+import { CATALOG, OrderContext, type Card } from "../machines/schema";
+import { command, setFault, type FaultMode } from "./api";
+import { Scenarios } from "./Scenarios";
 
 const decodeContext = Schema.decodeUnknownSync(OrderContext);
 
@@ -15,26 +27,51 @@ const CARDS: Record<Card, string> = {
   "0119": "•••• 0119 · times out once",
 };
 
-const command = async (orderId: string, body: Record<string, unknown>): Promise<SendResult> => {
-  const response = await fetch(`/checkout/api/orders/${encodeURIComponent(orderId)}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return response.json();
+const FAULTS: Record<FaultMode, string> = {
+  retryable: "Network lost (.retryable)",
+  overloaded: "Overloaded (.overloaded)",
 };
+const FAULT_SECONDS = [5, 10, 30, 60];
+
+/** Seconds left until `until`, ticking while there are any. */
+function useSecondsLeft(until: number | undefined) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!until) return;
+    const timer = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [until]);
+  return until ? Math.max(0, Math.ceil((until - now) / 1000)) : 0;
+}
 
 /** The order you're looking at, your other orders, and the commands the order takes in its current state. */
-export function Controls({ orderId, orders, onPick, onNew }: { orderId: string; orders: string[]; onPick: (orderId: string) => void; onNew: () => void }) {
+export function Controls({
+  orderId,
+  orders,
+  onPick,
+  onNew,
+}: {
+  orderId: string;
+  orders: string[];
+  onPick: (orderId: string) => void;
+  onNew: () => Promise<string | undefined>;
+}) {
   const { view } = useView("Order", orderId);
   const [street, setStreet] = useState("101 Townsend St");
   const [postcode, setPostcode] = useState("94107");
   const [card, setCard] = useState<Card>("4242");
   const [notice, setNotice] = useState<NoticeValue>();
   const [busy, setBusy] = useState(false);
+  const [faultMode, setFaultMode] = useState<FaultMode>("retryable");
+  const [faultSeconds, setFaultSeconds] = useState(10);
+  const [faultUntil, setFaultUntil] = useState<number>();
+  const faultLeft = useSecondsLeft(faultUntil);
   // Viewing an earlier event: the controls show the past, so they act only on the live order.
   const past = usePinned() !== undefined;
-  useEffect(() => setNotice(undefined), [orderId]);
+  useEffect(() => {
+    setNotice(undefined);
+    setFaultUntil(undefined);
+  }, [orderId]);
 
   const context = view && decodeContext(view.root.context);
   const value = String(view?.root.value ?? "");
@@ -52,9 +89,20 @@ export function Controls({ orderId, orders, onPick, onNew }: { orderId: string; 
     }
   };
   const can = (...states: string[]) => !busy && !past && states.includes(value);
+  const fault = async (mode: FaultMode | null) => {
+    try {
+      const result = await setFault(orderId, mode, mode ? faultSeconds : 0);
+      if (!result.ok) return setNotice({ ok: false, text: result.error });
+      setFaultUntil(result.active?.until);
+      setNotice({ ok: true, text: result.active ? `Payment/${orderId} fails with ${FAULTS[result.active.mode]} for ${faultSeconds} s` : `Payment/${orderId} answers again` });
+    } catch (error) {
+      setNotice({ ok: false, text: String(error) });
+    }
+  };
 
   return (
     <footer className="grid gap-2.5 border-t border-kumo-line bg-kumo-elevated p-3">
+      <Scenarios orderId={orderId} onNew={onNew} disabled={busy || past} />
       <div className="flex items-end gap-1.5">
         <Select label="Orders" value={orderId} onValueChange={(v) => onPick(String(v))} renderValue={(v) => `Order #${String(v)}`} className="min-w-0 flex-1">
           {orders.map((o) => (
@@ -63,7 +111,7 @@ export function Controls({ orderId, orders, onPick, onNew }: { orderId: string; 
             </Select.Option>
           ))}
         </Select>
-        <Button size="sm" variant="secondary" icon={PlusIcon} onClick={onNew}>
+        <Button size="sm" variant="secondary" icon={PlusIcon} onClick={() => void onNew()}>
           New order
         </Button>
       </div>
@@ -133,6 +181,37 @@ export function Controls({ orderId, orders, onPick, onNew }: { orderId: string; 
         <Button size="sm" variant="secondary-destructive" icon={ArrowUUpLeftIcon} disabled={!can("confirmed")} onClick={() => void run({ type: "REFUND" })}>
           Refund
         </Button>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <Select
+          aria-label="How the Payment fails"
+          value={faultMode}
+          onValueChange={(v) => setFaultMode(v as FaultMode)}
+          renderValue={(v) => FAULTS[v as FaultMode]}
+          className="min-w-0 flex-1"
+        >
+          {(Object.keys(FAULTS) as FaultMode[]).map((m) => (
+            <Select.Option key={m} value={m}>
+              {FAULTS[m]}
+            </Select.Option>
+          ))}
+        </Select>
+        <Select aria-label="For how long" value={faultSeconds} onValueChange={(v) => setFaultSeconds(Number(v))} renderValue={(v) => `${String(v)} s`} className="w-20 shrink-0">
+          {FAULT_SECONDS.map((n) => (
+            <Select.Option key={n} value={n}>
+              {n} s
+            </Select.Option>
+          ))}
+        </Select>
+        {faultLeft > 0 ? (
+          <Button size="sm" variant="secondary" icon={XIcon} disabled={past} onClick={() => void fault(null)}>
+            Stop · {faultLeft} s
+          </Button>
+        ) : (
+          <Button size="sm" variant="secondary-destructive" icon={LightningIcon} disabled={past} onClick={() => void fault(faultMode)}>
+            Fail Payment
+          </Button>
+        )}
       </div>
       <Notice value={notice} />
     </footer>
