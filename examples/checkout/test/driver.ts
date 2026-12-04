@@ -5,7 +5,7 @@ import { expect } from "vitest";
 import type { JournalEntry, MachineView } from "durable-machines/protocol";
 import type { Order, Payment } from "../src/worker/objects";
 import { assertTestCoverage, testPaths, type TestSut } from "@xstate/test/paths";
-import type { EventFromLogic, SnapshotFrom } from "xstate";
+import { transition, type EventFromLogic, type SnapshotFrom } from "xstate";
 import { orderMachine, totalOf } from "../src/machines/order";
 import { edgeOf, input, labelOf, shopperEvents, type Path } from "./model";
 
@@ -26,6 +26,15 @@ const projectionOf = (value: unknown, context: Record<string, unknown>) => ({
 });
 
 const modelProjection = (state: OrderStep) => projectionOf(state.value, state.context as never);
+
+/** The Payment's answer the model gives in `payment`, if the Order waits for one. */
+const answerOf = (state: OrderStep) => shopperEvents(state).find((e) => e.type === "PAID" || e.type === "FAIL");
+
+/** Where the model rests once the Payment has answered: past `payment`, which only lasts while a charge is in flight. */
+function settledProjection(state: OrderStep) {
+  const answer = state.value === "payment" ? answerOf(state) : undefined;
+  return modelProjection(answer ? transition(orderMachine, state, answer)[0] : state);
+}
 const viewProjection = (view: MachineView) => projectionOf(view.root.value, view.root.context);
 
 /** RPC types can't carry `MachineView`'s `unknown` fields, so the stub's `view()` is typed here. */
@@ -52,6 +61,27 @@ async function command(orderId: string, event: OrderEvent) {
   return (await response.json()) as { ok: boolean; value?: unknown; error?: string };
 }
 
+/** Work an object still has in flight: pending durability calls and alarms (timers), and outbox messages. */
+function inFlight(stub: DurableObjectStub<Order | Payment>) {
+  return runInDurableObject(stub, async (o: Order | Payment, state) => {
+    // Restoring reattaches invokes to their durable calls.
+    await o.machine.start();
+    const { sql } = state.storage;
+    const count = (table: string, where = "") =>
+      sql.exec("SELECT name FROM sqlite_master WHERE name = ?", table).toArray().length
+        ? sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} ${where}`).one().n
+        : 0;
+    return count("durability_calls", "WHERE status = 'pending'") + count("durability_alarms", "WHERE status = 'pending'") + count("xstate_outbox");
+  });
+}
+
+/** Wait until neither object has work in flight. */
+async function settle(orderId: string) {
+  const { order, payment } = objects(orderId);
+  const busy = async () => (await inFlight(order)) + (await inFlight(payment));
+  expect(await until(busy, (n) => n === 0), `${orderId} settles`).toBe(0);
+}
+
 /** Stop the object and drop its memory; the next call restores it from storage. */
 async function evict(stub: DurableObjectStub) {
   // Rejects when the object isn't running, which is fine: then it has nothing in memory.
@@ -64,6 +94,9 @@ export type RunOptions = { evict: boolean };
  * Run one path with `@xstate/test`. The driver sends each event to the real objects,
  * and the runner compares the Order with the model after every step. With `evict`,
  * both objects are evicted after every step, so each step starts from a restored snapshot.
+ * Evicting waits for work in flight, so a charge started before it finishes: these runs
+ * wait for both objects to settle, then compare with where the model rests after the
+ * Payment's answer.
  */
 export async function runPath(path: Path, orderId: string, { evict: evicting }: RunOptions) {
   const { order, payment } = objects(orderId);
@@ -72,7 +105,7 @@ export async function runPath(path: Path, orderId: string, { evict: evicting }: 
   await runInDurableObject(payment, (p) => p.machine.setClock({ playing: true, pace: 0 }));
 
   const sut: TestSut<OrderStep, OrderEvent> = {
-    projectModel: modelProjection,
+    projectModel: evicting ? settledProjection : modelProjection,
     create: () => ({
       send: async (event, { snapshot }) => {
         const label = `${path.name} · ${labelOf(event)}`;
@@ -92,7 +125,10 @@ export async function runPath(path: Path, orderId: string, { evict: evicting }: 
         // Only the Payment may move the Order meanwhile.
         if (after.journal.every((e) => e.seq <= seq || e.kind === "restored")) expect(after.root, `${label} · restored`).toEqual(before.root);
       },
-      read: async () => viewProjection(await viewOf(order)),
+      read: async () => {
+        if (evicting) await settle(orderId);
+        return viewProjection(await viewOf(order));
+      },
     }),
   };
   const { coverage } = await testPaths(orderMachine, { input, fromEvents: path.steps.map((step) => step.event), strictReplay: true, sut });
