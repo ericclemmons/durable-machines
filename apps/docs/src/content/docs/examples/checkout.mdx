@@ -63,6 +63,17 @@ await env.Order.getByName("a1b2c3").send({ type: "CHECKOUT" });
 
 Add an item, check out and submit. Pick the card that's declined first, then retry with one that goes through. Click any event to see the order as it was right after it.
 
+Or pick a **Scenario**. Each one opens a new order, sets its clock to Instant (no 700 ms wait per hop) and plays a scripted run. Then press ↑/↓ in the events to step through it:
+
+| Scenario | What happens |
+| --- | --- |
+| Happy path | Two items, an address and the `4242` card: charged and confirmed. |
+| Decline, then retry | `0002` is declined, so the Order retries with `4242`, as a new attempt with its own idempotency key. |
+| Lost answer | `0119` is charged but the answer is lost. The Payment can't know, so it waits in `retrying` and asks again with the same key, and gets the same charge. |
+| Payment unreachable | The Payment throws a retryable error for 6 s. The Order's outbox retries, gives up with `outbox.failed` and declines. Once the Payment is back, a retry goes through. |
+
+**Fail Payment** makes this order's Payment throw the runtime's own errors for 5 to 60 s: one with `.retryable` set (a lost connection) or with `.overloaded` set. The Order's outbox treats them differently. It retries a retryable error a few times with a short backoff, then gives up with `outbox.failed`. It backs off longer from an overloaded object, off the retry budget, so a short overload recovers and the order is confirmed. The events list shows each `retrying` row and the `dead letter`.
+
 <Demo src="/checkout/" title="Durable checkout" />
 
 ## What's running

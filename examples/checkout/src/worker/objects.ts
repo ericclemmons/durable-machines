@@ -2,10 +2,11 @@ import { DurableObject } from "cloudflare:workers";
 import { Data, Effect, Exit } from "effect";
 import type { EventFromLogic } from "xstate";
 import { DurableMachine } from "durable-machines";
-import type { Envelope } from "durable-machines/protocol";
+import type { ClockSettings, Envelope } from "durable-machines/protocol";
 import { orderMachine } from "../machines/order";
 import { paymentMachine } from "../machines/payment";
 import { TIMEOUT, type Card } from "../machines/schema";
+import { Fault, type FaultMode } from "./fault";
 
 /** Each hop between objects waits this long, so you can watch it travel. */
 const PACE = 700;
@@ -82,6 +83,11 @@ export class Order extends DurableObject<Env> {
   view() {
     return this.machine.view();
   }
+
+  /** The debugger clock's speed for this object: `pace: 0` is Instant. */
+  setClock(settings: ClockSettings) {
+    return this.machine.setClock(settings);
+  }
 }
 
 /** One per order: charges and refunds it at the payment provider, and tells the Order how that went. */
@@ -120,11 +126,25 @@ export class Payment extends DurableObject<Env> {
     pace: PACE,
   });
 
-  send(event: EventFromLogic<typeof paymentMachine>, envelope?: Envelope) {
+  /** Set from the page, so you can watch the Order's outbox retry, back off and give up. */
+  readonly fault = new Fault();
+
+  async send(event: EventFromLogic<typeof paymentMachine>, envelope?: Envelope) {
+    this.fault.check();
     return this.machine.send(event, envelope);
   }
 
   view() {
     return this.machine.view();
+  }
+
+  setClock(settings: ClockSettings) {
+    return this.machine.setClock(settings);
+  }
+
+  /** Fail every `send` for `seconds` with the runtime's overloaded or retryable error. `null` ends it. */
+  setFault(mode: FaultMode | null, seconds: number) {
+    this.fault.set(mode, seconds);
+    return this.fault.active;
   }
 }

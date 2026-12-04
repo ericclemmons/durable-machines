@@ -59,8 +59,10 @@ function useOrders() {
       setError(undefined);
       setOrders((list) => [orderId, ...list].slice(0, KEEP));
       pick(orderId);
+      return orderId;
     } catch (cause) {
       setError(String(cause));
+      return undefined;
     }
   };
   useEffect(() => {
@@ -137,7 +139,7 @@ export function App() {
                 />
               </header>
             }
-            footer={<Controls orderId={orders.current} orders={orders.orders} onPick={orders.pick} onNew={() => void orders.open()} />}
+            footer={<Controls orderId={orders.current} orders={orders.orders} onPick={orders.pick} onNew={orders.open} />}
           />
           <Sidebar.ResizeHandle />
         </Sidebar>
