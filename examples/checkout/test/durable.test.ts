@@ -190,6 +190,33 @@ describe("messages", () => {
     expect(view.journal.filter((e) => e.kind === "dead-letter" || e.event.type === "outbox.failed")).toEqual([]);
   });
 
+  it("doesn't set the deliver alarm in the past for a row another run is still sending", async () => {
+    const orderId = "overlap-hung";
+    await setPace(orderId, 60_000, 0);
+    faultPayment((real) => ({
+      getByName: (name) => ({
+        send: async (event, envelope) => {
+          await scheduler.wait(1_500);
+          return real.getByName(name).send(event, envelope);
+        },
+      }),
+    }));
+    await checkout(orderId, "4242");
+    await runInDurableObject(env.Order.getByName(orderId), async (order: Order, state) => {
+      const { sql } = state.storage;
+      sql.exec("UPDATE xstate_outbox SET due = 0");
+      const deliverDue = (order.machine as unknown as Record<symbol, () => Promise<void>>)[Symbol.for("durable-machines.deliverDue")]!.bind(order.machine);
+      const hung = deliverDue();
+      await scheduler.wait(50);
+      // The second run finds only the hung row, overdue since 1970.
+      await deliverDue();
+      const [alarm] = sql.exec<{ scheduled_at: number }>("SELECT scheduled_at FROM durability_alarms WHERE name LIKE '%deliver%'").toArray();
+      expect(alarm!.scheduled_at).toBeGreaterThan(Date.now());
+      await hung;
+    });
+    expect((await orderIn(orderId, "confirmed")).root.value).toBe("confirmed");
+  });
+
   it("confirms a declined order when the Payment took the charge after all", async () => {
     // The outbox gives up within 4 s; the Payment's 5 s pace makes its answer come later.
     const orderId = "lost-answer";
