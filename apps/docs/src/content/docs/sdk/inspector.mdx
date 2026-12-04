@@ -22,6 +22,7 @@ The map works like a street map: zoomed out you see places, zoomed in you see st
 - **Invoked services.** Map an invoked actor's `src` to the part it calls (`services` on the map), and its call and reply light that wire.
 - **Stacks.** An app can draw one box per object in flight and stack settled ones behind a single box (`stack` on a part), which says how many are behind it.
 - **Initial states.** Each object's `xstate.init` is hidden from the events list until you show it.
+- **Where a message arrived.** Each `sent` row in the events list says what the message did where it arrived: `↳ step 12: charging → paid`, or that it was ignored, rejected or a duplicate. The two rows share the message's id, which both journals keep. Until the receiver handles it, the row says `↳ not handled yet`. If the receiver's row isn't in the list (a page not loaded yet, or the `xstate.init` of an object the message created, while those are hidden), it says `arrived` with no step.
 
 ## How it connects
 

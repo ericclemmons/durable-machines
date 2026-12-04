@@ -98,19 +98,28 @@ export function EventPanel({
   // Each object's first entry is its xstate.init: its initial state. Hidden unless you ask,
   // since the message that created the object already says it started.
   const [showInit, setShowInit] = useState(() => localStorage.getItem("events:init") === "shown");
-  const { rows, skipped, inits, byOwner, more } = useMemo(() => {
+  const { rows, skipped, inits, byOwner, more, receiverOf, stepOf } = useMemo(() => {
     const all = views
       .flatMap(([owner, v]) => v.journal.map((entry) => ({ owner, root: v.machineId, entry })))
       .sort((a, b) => compareEntries(a.owner, a.entry, b.owner, b.entry));
     const isInit = (r: (typeof all)[number]) => r.entry.event.type === "xstate.init";
     const shown = showInit ? all : all.filter((r) => !isInit(r));
     const limit = 300 + olderCount();
+    const rows = shown.slice(-limit);
+    const skipped = Math.max(0, shown.length - limit);
+    // What each message did where it arrived, by its id, so a sent row can say it.
+    const receiverOf = new Map<string, (typeof all)[number]>();
+    for (const r of all)
+      if (r.entry.messageId && r.entry.kind !== "sent" && !receiverOf.has(r.entry.messageId))
+        receiverOf.set(r.entry.messageId, r);
     return {
-      rows: shown.slice(-limit),
-      skipped: Math.max(0, shown.length - limit),
+      rows,
+      skipped,
       more: hasOlder(),
       inits: all.filter(isInit).length,
       byOwner: new Map(views),
+      receiverOf,
+      stepOf: new Map(rows.map((r, i) => [r, skipped + i + 1])),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [version, showInit]);
@@ -241,6 +250,7 @@ export function EventPanel({
                       ) : null}
                       {e.detail && <span className="truncate">{e.detail}</span>}
                     </span>
+                    {e.kind === "sent" && e.messageId && <Arrival arrival={receiverOf.get(e.messageId)} stepOf={stepOf} />}
                     {isPinned && (Object.keys(payload).length > 0 || e.source !== "external" || e.messageId || e.traceId) && (
                       <span className="grid gap-0.5 rounded-md bg-kumo-recessed px-2 py-1.5">
                         {e.source !== "external" && <span className="font-mono text-[11px] text-kumo-subtle">from {e.source}</span>}
@@ -265,6 +275,32 @@ export function EventPanel({
       <Status busy={busy} sendingText={sendingText} />
       {footer}
     </section>
+  );
+}
+
+type Row = { owner: string; root: string; entry: JournalEntry };
+
+/**
+ * What a sent message did where it arrived, matched by its message id: the receiver's
+ * transition (and its step), or that it was ignored, rejected or a duplicate.
+ */
+function Arrival({ arrival, stepOf }: { arrival: Row | undefined; stepOf: Map<Row, number> }) {
+  if (!arrival) return <span className="text-xs text-kumo-subtle">↳ not handled yet</span>;
+  const { entry } = arrival;
+  const n = stepOf.get(arrival);
+  const what =
+    entry.kind === "transition" || entry.kind === "restored"
+      ? changeLines(entry.from, entry.to).join(", ")
+      : entry.kind === "unhandled"
+        ? `ignored in ${formatValue(entry.from)}`
+        : (KIND[entry.kind].text || entry.kind) + (entry.detail ? `: ${entry.detail}` : "");
+  return (
+    <span className="flex min-w-0 items-center gap-1.5 text-xs text-kumo-subtle">
+      <span className="shrink-0">↳ {n ? `step ${n}` : "arrived"}:</span>
+      <code className="truncate font-mono" title={what}>
+        {what}
+      </code>
+    </span>
   );
 }
 
