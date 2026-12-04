@@ -224,23 +224,53 @@ describe("messages", () => {
 });
 
 describe("retention", () => {
-  it("deletes a refunded order's storage once it has been done long enough", async () => {
-    const orderId = "retention";
+  /** Refund a paid order, then pretend it finished 31 days ago and crash it, so `expire` is overdue on the next start. */
+  async function refundedLongAgo(orderId: string, orderPace: number) {
     await setPace(orderId, 0, 0);
     await checkout(orderId, "4242");
     await orderIn(orderId, "confirmed");
+    await setPace(orderId, orderPace, 0);
     await post(orderId, { type: "REFUND" });
-    const done = await orderIn(orderId, "refund");
-    expect(done.root.status).toBe("done");
-    const doneAt = await runInDurableObject(env.Order.getByName(orderId), (_order: Order, state) => state.storage.kv.get<number>("xstate:done-at"));
-    expect(doneAt).toBeTypeOf("number");
-    // Pretend it finished 31 days ago. The next start sets the `expire` alarm, now overdue.
-    await runInDurableObject(env.Order.getByName(orderId), (_order: Order, state) => state.storage.kv.put("xstate:done-at", Date.now() - 31 * 86_400_000));
+    expect((await orderIn(orderId, "refund")).root.status).toBe("done");
+    await runInDurableObject(env.Order.getByName(orderId), (_order: Order, state) => {
+      expect(state.storage.kv.get("xstate:done-at")).toBeTypeOf("number");
+      state.storage.kv.put("xstate:done-at", Date.now() - 31 * 86_400_000);
+    });
     await abortAllDurableObjects();
     await viewOf(env.Order.getByName(orderId));
-    // Deleted, then started again on the next read: a new order, as if it never existed.
-    const fresh = await orderIn(orderId, "idle");
-    expect(fresh.root.value).toBe("idle");
-    expect(fresh.journal.filter((e) => e.event.type === "REFUND")).toEqual([]);
+  }
+
+  it("deletes a refunded order once it has been done long enough, and keeps a tombstone", async () => {
+    const orderId = "retention";
+    await refundedLongAgo(orderId, 0);
+    let after: SendResult = { ok: true, value: undefined };
+    const end = Date.now() + 10_000;
+    while (after.ok !== false && Date.now() < end) {
+      await scheduler.wait(200);
+      after = await post(orderId, { type: "ADD_ITEM", sku: MUG.sku }).catch((): SendResult => ({ ok: true, value: undefined }));
+    }
+    // Deleted: it rejects messages instead of starting a new order.
+    expect(after).toMatchObject({ ok: false, error: expect.stringMatching(/was deleted on .* \(deleteWhenDone\)/) });
+    await runInDurableObject(env.Order.getByName(orderId), async (_order: Order, state) => {
+      expect(await state.storage.getAlarm()).toBeNull();
+      expect([...state.storage.kv.list()].map(([key]) => key)).toEqual(["xstate:deleted"]);
+      // durability creates its (empty) schema when the object starts; nothing is scheduled in it.
+      expect(state.storage.sql.exec("SELECT count(*) AS n FROM durability_alarms").one().n).toBe(0);
+      const tables = state.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").toArray().map((r) => r.name);
+      expect(tables).not.toContain("xstate_outbox");
+    });
+    // `reset()` brings it back as a new order.
+    await runInDurableObject(env.Order.getByName(orderId), (order: Order) => order.machine.reset());
+    expect((await viewOf(env.Order.getByName(orderId))).root.value).toBe("idle");
+  });
+
+  it("waits for the outbox to empty before deleting", async () => {
+    const orderId = "retention-outbox";
+    // The refund for the Payment waits in the outbox for a minute.
+    await refundedLongAgo(orderId, 60_000);
+    await scheduler.wait(2_500);
+    const view = await viewOf(env.Order.getByName(orderId));
+    expect(view.root.value).toBe("refund");
+    expect(view.outbox).toHaveLength(1);
   });
 });

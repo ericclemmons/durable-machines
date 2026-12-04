@@ -47,7 +47,7 @@ Use them for anything that touches the outside world. A machine declares an acti
 | --- | --- | --- |
 | `clientEvents` | `[]` | Event types WebSocket clients may send. By default, clients can only watch. |
 | `children` | `{}` | Machines this one spawns, by `src`, so clients can draw them. |
-| `deleteWhenDone` | off | `true` or `{ afterMs }`. Once the root machine is in a final state this long (30 days for `true`), the object deletes its storage with `storage.deleteAll()`, alarm included, so it stops existing. A later request finds it new. The checkout's orders and the bank's transfers use it. |
+| `deleteWhenDone` | off | `true` or `{ afterMs }`. Once the root machine has been in a final state this long (30 days for `true`), the object deletes its alarm and storage (`deleteAlarm()`, then `deleteAll()`), so it works on any compatibility date. It keeps one tombstone key: after that it rejects every message ("was deleted … (deleteWhenDone)", so a sender gets `outbox.failed`), and runs no alarms. `reset()` starts it again. It waits while outbox messages are still going out. Objects already done when you turn it on start counting on their next start. The checkout's orders and the bank's transfers use it. |
 | `createdBy` | none | `{ event, input: (event, name) => Input }`, in place of `input`, for objects another object creates. There is no machine until `event` arrives: its input comes from that event and is saved, and other events are rejected with "hasn't been created yet". `reset()` makes the object wait again. |
 | `journal` | `{ maxAgeMs: 30 days }` | The [journal](/sdk/journal/)'s retention, and `cold` storage for entries past it, such as `r2JournalStorage(env.JOURNAL, ctx)`. Without `cold`, old entries are deleted. |
 | `journalSize` | `120` | How many recent events the object sends clients. Older ones stay in the journal. |
@@ -74,22 +74,29 @@ Use them for anything that touches the outside world. A machine declares an acti
 
 Saved objects restore into the machine you deploy next. XState checks that: a snapshot whose machine `version` differs is passed to the machine's `migrate(snapshot, fromVersion)`, and restoring fails without one, or when the snapshot is in a state that no longer exists.
 
-So when you remove or rename a state an object could be resting in, set a new `version` and write a `migrate` that moves those objects. Final states don't count: an object there has nothing left to run.
+So when you remove or rename a state an object could be resting in, set a new `version` and write a `migrate` that moves those objects. That includes final states: a finished object is still restored when it is read. The one exception is a root final state of a machine with `deleteWhenDone`; even then, its objects stay until they are deleted, so keep the state that long after the change.
 
-`durable-machines/versions` checks this before you deploy. Commit a `machines.lock.json` with each deploy, and run the check in CI:
+`durable-machines/versions` checks this before you deploy. `machines.lock.json` records, for each machine, every `version` ever deployed and the states its objects may rest in. It only grows: objects saved by an old version can still be out there, so a removed version needs a `migrate`.
 
 ```ts
-import { checkStates, lockOf } from "durable-machines/versions";
+// scripts/check-versions.ts, run by `pnpm check`
+import { runVersionsCheck } from "durable-machines/versions/cli";
 
-// After a deploy: record what saved objects may be resting in.
-writeFileSync("machines.lock.json", JSON.stringify(lockOf([orderMachine, paymentMachine]), null, 2));
-
-// Before the next one: one line per problem, such as
-// `order: "shipping" removed, but the version is still 1.`
-const problems = checkStates([orderMachine, paymentMachine], JSON.parse(readFileSync("machines.lock.json", "utf8")));
+process.exitCode = runVersionsCheck({
+  machines: [{ machine: orderMachine, deleteWhenDone: true }, paymentMachine],
+  lockFile: new URL("../machines.lock.json", import.meta.url),
+  write: process.argv.includes("--write"),
+});
 ```
 
-The examples run it in `pnpm check` (`scripts/check-versions.ts`; `pnpm check:versions --write` updates the lock).
+It checks the machines against the lock in your tree and against the one on `origin/main` (what's deployed), so editing the lock can't hide a removed state. It fails when:
+
+- a state recorded for the current version is gone, and the version is the same;
+- a recorded version isn't the current one, and the machine has no `migrate`;
+- the lock dropped a version or state that `origin/main` has, or lists a machine the check doesn't;
+- the lock doesn't have the current version as it is (`--write` adds it; it never removes anything).
+
+Without `origin/main` (a first commit), it checks the working lock only. `lockOf`, `checkStates` and `droppedFrom` from `durable-machines/versions` do the same without Node.
 
 ## Why an RPC method?
 

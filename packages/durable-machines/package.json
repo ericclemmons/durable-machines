@@ -25,6 +25,7 @@
     "./clock": "./src/clock.ts",
     "./graph": "./src/graph-coverage.ts",
     "./versions": "./src/versions.ts",
+    "./versions/cli": "./src/versions-cli.ts",
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -50,6 +51,10 @@
       "./versions": {
         "types": "./dist/versions.d.ts",
         "default": "./dist/versions.js"
+      },
+      "./versions/cli": {
+        "types": "./dist/versions-cli.d.ts",
+        "default": "./dist/versions-cli.js"
       },
       "./package.json": "./package.json"
     }

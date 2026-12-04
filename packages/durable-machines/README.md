@@ -50,6 +50,12 @@ await env.Transfer.getByName("t-42").send({ type: "transfer.cleared" });
 | `durable-machines/clock` | A debugger clock that holds messages until you step |
 | `durable-machines/graph` | Checks that a machine's diagram shows every transition, and reads the conditions on each one |
 
+## Upgrading to 0.4
+
+- **`deleteWhenDone` is opt-in.** Objects that are already finished when you turn it on start their 30 days on their next start (that's when they record `xstate:done-at`), not from when they finished.
+- **A deleted object stays deleted.** It keeps one tombstone key and rejects messages, so whoever sends to it gets `outbox.failed`. Call `reset()` to use the name again.
+- **Commit `machines.lock.json`.** Run `runVersionsCheck` from `durable-machines/versions/cli` in CI; `--write` appends the current versions.
+
 ## Upgrading to 0.3
 
 - **The machine owns `alarm()`.** Remove any `alarm()` method from your Durable Object class; the constructor throws if one is there. For scheduled work of your own, attach a `durability` helper with `{ context: this.ctx }`: it joins the machine's scheduler.

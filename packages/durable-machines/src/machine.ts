@@ -44,6 +44,10 @@ const INPUT_KEY = "xstate:input";
 const CLOCK_KEY = "xstate:clock";
 /** When the root machine reached a final state, for `deleteWhenDone`. */
 const DONE_KEY = "xstate:done-at";
+/** The tombstone `deleteWhenDone` leaves: when the object was deleted. */
+const DELETED_KEY = "xstate:deleted";
+/** How soon `expire` looks again when outbox messages still wait to go out. */
+const EXPIRE_RETRY_MS = 10 * 60_000;
 const OUTBOX_TABLE = "xstate_outbox";
 // A parked outbox message waits this far out until the clock releases it.
 const PARKED_FOR = 365 * DAY_MS;
@@ -211,6 +215,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   #wakeAt: number | undefined;
   #deliverAt: number | undefined;
   #expireAt: number | undefined;
+  /** Set when `deleteWhenDone` deleted this object; it rejects everything until `reset()`. */
+  #deletedAt: number | undefined;
   /** Outbox rows a `deliver` run is working on now. */
   readonly #inFlight = new Set<string>();
   /** Outbox rows the next save deletes, with the turn that gave them up. */
@@ -304,6 +310,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     Object.defineProperty(host, "alarm", {
       value: async (info?: AlarmInvocationInfo) => {
         await this.start();
+        // A deleted object has nothing scheduled; running the scheduler would write its tables back.
+        if (this.#deletedAt !== undefined) return;
         await this.#alarms.alarm(info);
       },
       configurable: true,
@@ -319,10 +327,11 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   }
 
   override async onStart(): Promise<void> {
+    this.#deletedAt = this.lifecycle.storage.kv.get<number>(DELETED_KEY);
+    // Deleted by `deleteWhenDone`: no machine, no tables, no alarms. Only `reset()` revives it.
+    if (this.#deletedAt !== undefined) return;
     await this.#exclusive(async () => {
-      this.#ctx.storage.sql.exec(
-        `CREATE TABLE IF NOT EXISTS ${OUTBOX_TABLE} (id TEXT PRIMARY KEY, delivery TEXT NOT NULL, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, overloads INTEGER NOT NULL DEFAULT 0)`,
-      );
+      this.#createTables();
       this.#moveLifecycleJobs();
       await this.#boot();
       await this.#save();
@@ -332,6 +341,17 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     });
     this.#pending.push(this.#alarms.raiseActivity("on"));
     await this.#drain();
+  }
+
+  #createTables() {
+    this.#ctx.storage.sql.exec(
+      `CREATE TABLE IF NOT EXISTS ${OUTBOX_TABLE} (id TEXT PRIMARY KEY, delivery TEXT NOT NULL, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, overloads INTEGER NOT NULL DEFAULT 0)`,
+    );
+  }
+
+  /** What a deleted object answers. */
+  #gone() {
+    return `${this.#self} was deleted on ${new Date(this.#deletedAt ?? 0).toISOString()}, after it finished (deleteWhenDone)`;
   }
 
   /**
@@ -382,6 +402,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
 
   /** The current snapshot. Read-only: change it with `send()`. */
   get snapshot(): SnapshotFrom<TLogic> {
+    if (this.#deletedAt !== undefined) throw new Error(this.#gone());
     if (!this.#state) throw new Error(this.#durable ? `${this.#self} hasn't been created yet` : "DurableMachine has not started");
     return this.#state as SnapshotFrom<TLogic>;
   }
@@ -418,6 +439,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   async #send(event: AnyEvent, envelope?: Envelope): Promise<SendResult> {
     await this.start();
     await this.lifecycle.ready();
+    if (this.#deletedAt !== undefined) return { ok: false, error: this.#gone() };
     const createdBy = this.#options.createdBy;
     if (createdBy && event.type === createdBy.event) return this.#create(createdBy, event, envelope);
     const result = await this.#exclusive(() =>
@@ -607,16 +629,25 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   async reset(): Promise<void> {
     await this.start();
     await this.lifecycle.ready();
+    const revived = this.#deletedAt !== undefined;
     await this.#exclusive(async () => {
+      const { kv } = this.lifecycle.storage;
+      this.#createTables();
       // Alarms already set find nothing to do when they fire.
       this.#ctx.storage.sql.exec(`DELETE FROM ${OUTBOX_TABLE}`);
-      this.lifecycle.storage.kv.delete(STORAGE_KEY);
-      this.lifecycle.storage.kv.delete(INPUT_KEY);
+      kv.delete(STORAGE_KEY);
+      kv.delete(INPUT_KEY);
+      kv.delete(DONE_KEY);
+      kv.delete(DELETED_KEY);
+      this.#deletedAt = undefined;
       await this.#log.clear();
       this.#wakeAt = undefined;
+      // A finished machine set `expire`. Move it out of reach: a new run sets it again when done.
+      if (this.#expireAt !== undefined) await this.#tx(() => this.#alarms.expire(Date.now() + 365 * DAY_MS));
       await this.#boot();
       await this.#save();
     });
+    if (revived) this.#pending.push(this.#alarms.raiseActivity("on"));
     await this.#drain();
     if (!this.#state) return;
     this.#broadcast(JSON.stringify({ type: "xstate.reset", view: this.#view() } satisfies MachineReset));
@@ -626,6 +657,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   /** Everything a client draws: definitions, snapshots, journal and outbox. */
   async view(): Promise<MachineView> {
     await this.start();
+    if (this.#deletedAt !== undefined) throw new Error(this.#gone());
     if (!this.#state) throw new Error(`${this.#self} hasn't been created yet`);
     return this.#view();
   }
@@ -651,8 +683,11 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     const keep = this.#keepDone;
     if (keep === undefined || state.status !== "done") return;
     const { kv } = this.lifecycle.storage;
-    const doneAt = kv.get<number>(DONE_KEY) ?? Date.now();
-    kv.put(DONE_KEY, doneAt);
+    let doneAt = kv.get<number>(DONE_KEY);
+    if (doneAt === undefined) {
+      doneAt = Date.now();
+      kv.put(DONE_KEY, doneAt);
+    }
     if (this.#expireAt === doneAt + keep) return;
     this.#expireAt = doneAt + keep;
     await this.#alarms.expire(this.#expireAt);
@@ -665,13 +700,26 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     const keep = this.#keepDone;
     const doneAt = this.lifecycle.storage.kv.get<number>(DONE_KEY);
     if (keep === undefined || doneAt === undefined || (this.#state as { status?: string } | undefined)?.status !== "done" || doneAt + keep > Date.now()) return;
-    // Empty storage, alarm included, so the object stops existing. Then abort at once, before the
-    // scheduler records this run: memory still holds the finished machine, and any write now
-    // would bring storage back. A later request finds the object new.
     await this.#exclusive(async () => {
-      await this.#ctx.storage.deleteAll();
+      // A message still waiting to go out (the last answer, say) would be lost: wait for it.
+      if (this.#rows("", "LIMIT 1").length) {
+        this.#expireAt = Date.now() + EXPIRE_RETRY_MS;
+        await this.#tx(() => this.#alarms.expire(this.#expireAt!));
+        return;
+      }
+      const { storage } = this.#ctx;
+      // The alarm first: on compatibility dates before 2026-02-24, deleteAll() leaves it set.
+      await storage.deleteAlarm();
+      await storage.deleteAll();
+      // A tombstone, so later messages are rejected instead of starting a new machine here.
+      const deletedAt = Date.now();
+      storage.kv.put(DELETED_KEY, deletedAt);
+      // Written to disk before the abort, which drops writes not yet confirmed.
+      await storage.sync();
       console.log(`DurableMachine: deleted ${this.#self}, done since ${new Date(doneAt).toISOString()}`);
-      this.#ctx.abort("deleteWhenDone");
+      // Abort before the scheduler records this run, which would write its tables back. Memory
+      // still holds the finished machine; the restart reads the tombstone.
+      this.#ctx.abort("deleteWhenDone", { retryAlarm: false });
     });
   }
 

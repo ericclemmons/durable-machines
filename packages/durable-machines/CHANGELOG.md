@@ -2,8 +2,9 @@
 
 ## 0.4.0
 
-- `deleteWhenDone` (`true` for 30 days, or `{ afterMs }`): once the root machine has been in a final state that long, an `expire` alarm deletes the object's storage with `storage.deleteAll()`, so it stops existing. Off by default.
-- `durable-machines/versions`: `lockOf(machines)` records every non-final state per machine `version`; `checkStates(machines, lock)` fails when a state saved objects may rest in is gone without a new `version` and a `migrate`. The examples run it in `pnpm check`.
+- `deleteWhenDone` (`true` for 30 days, or `{ afterMs }`): once the root machine has been in a final state that long, an `expire` alarm runs `deleteAlarm()` and `deleteAll()` (any compatibility date) and leaves a tombstone key. The object then rejects every message, so senders get `outbox.failed`, and runs no alarms; `reset()` starts it again. It waits while outbox messages are still going out. Off by default.
+- Objects that were already done when `deleteWhenDone` is turned on record when they finished on their next start, and count 30 days from then.
+- `durable-machines/versions`: `machines.lock.json` keeps, per machine, every deployed `version` and the states its objects may rest in (final ones too, except root final states with `deleteWhenDone`). `checkStates` fails when a state is gone without a new version, or an old version has no `migrate`; `droppedFrom` fails when the lock lost anything. `durable-machines/versions/cli` (`runVersionsCheck`) also checks against the lock on `origin/main`, and `--write` only appends. The examples run it in `pnpm check`.
 
 ## 0.3.0
 
