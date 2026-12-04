@@ -26,6 +26,7 @@ actions: {
 
 - **Nothing is lost.** The message is written in the same storage transaction as the state that sent it. If the object crashes before the transaction commits, neither happened. If it crashes after, the message is still sent.
 - **Nothing is processed twice.** Every message carries an id. The receiver remembers the last 500 it processed and acknowledges a repeat without running it.
+- **You can follow it.** The sender's `sent` entry and the receiver's entry share the message id, and every message carries the trace of the event that caused it. See [Tracing](/sdk/journal/#tracing-across-objects).
 - **Retries back off.** Delivery follows the [Durable Object error guidance](https://developers.cloudflare.com/durable-objects/best-practices/error-handling/): a fresh stub per attempt, backoff on retryable errors, and a longer wait when the receiver is overloaded.
 
 ## When a message can't be delivered
@@ -55,6 +56,8 @@ await step.do("report failed", () =>
   ),
 );
 ```
+
+Add `traceId` to the envelope to keep the message in an existing trace, such as the build's.
 
 The receiver drops any message whose `messageId` it has already processed. So one id must mean one message:
 

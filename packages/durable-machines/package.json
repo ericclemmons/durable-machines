@@ -1,6 +1,6 @@
 {
   "name": "durable-machines",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "XState machines in Durable Objects that you can watch live.",
   "license": "MIT",
   "homepage": "https://durable-machines.ericclemmons.workers.dev/",
@@ -51,12 +51,16 @@
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "prepack": "pnpm run build"
+  },
+  "dependencies": {
+    "durability": "^5.6.1"
   },
   "peerDependencies": {
     "agents": "^0.33.0",

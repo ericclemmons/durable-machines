@@ -24,6 +24,8 @@ async function provider(call: "charge" | "refund", card?: Card, tries = 0) {
 export class Order extends DurableObject<Env> {
   readonly machine = new DurableMachine(this, orderMachine, {
     input: (orderId) => ({ orderId }),
+    // One order, one trace: every message it causes, in any object, carries the order id.
+    traceId: (_event, orderId) => orderId,
     actions: { toPayment: (event) => this.machine.deliver("Payment", event.orderId, event) },
     pace: PACE,
   });

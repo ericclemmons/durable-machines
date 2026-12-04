@@ -16,6 +16,8 @@ const decodeStart = Schema.decodeUnknownSync(TransferStart);
 export class BankAccount extends DurableObject<Env> {
   readonly machine = new DurableMachine(this, accountMachine, {
     input: (accountId) => ({ accountId, balance: OPENING_BALANCE, frozen: false }),
+    // A transfer is one trace across the accounts, the Transfer and the Bank.
+    traceId: (event) => (event.type === "transfer.send" ? event.transferId : undefined),
     actions: { toTransfer: ({ transferId, event }) => this.machine.deliver("Transfer", transferId, event) },
     pace: PACE,
   });
