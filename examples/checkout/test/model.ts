@@ -150,7 +150,8 @@ function paymentEvents(snapshot: PaymentSnapshot, runtime: boolean) {
   });
 }
 
-const paymentKey = (snapshot: PaymentSnapshot) => JSON.stringify([snapshot.value, snapshot.context.tries, snapshot.context.card, snapshot.context.reason !== null]);
+// A timeout retries until the provider answers, so `tries` has no bound: only "tried before" counts.
+const paymentKey = (snapshot: PaymentSnapshot) => JSON.stringify([snapshot.value, snapshot.context.tries > 0, snapshot.context.card, snapshot.context.reason !== null]);
 
 /** Every state and state-changing transition of the Payment, and the ones a test can reach. */
 export function paymentUniverse() {

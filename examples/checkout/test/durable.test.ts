@@ -273,6 +273,55 @@ describe("operations", () => {
   });
 });
 
+describe("operation failures", () => {
+  it("retries a refund that failed, as a new try of the same refund", async () => {
+    const orderId = "refund-retry";
+    await setPace(orderId, 0, 0);
+    await checkout(orderId, "4242");
+    await orderIn(orderId, "confirmed");
+    provider.failRefunds = 1;
+    await post(orderId, { type: "REFUND" });
+    const failed = await until(() => viewOf(payments.getByName(orderId)), (v) => v.root.value === "charged" && v.root.context.reason !== null);
+    expect(failed.root.context.reason).toBe("Refund service unavailable");
+    // Before the fix, both refund calls had one operation id, and the second got the stored failure.
+    await runInDurableObject(payments.getByName(orderId), (payment: Payment) => payment.machine.send({ type: "payment.refund", orderId }));
+    expect((await paymentIn(orderId, "refunded")).root.value).toBe("refunded");
+    await runInDurableObject(payments.getByName(orderId), (_payment: Payment, state) => {
+      const ids = state.storage.sql.exec<{ id: string }>("SELECT id FROM durability_calls WHERE id LIKE 'refundCharge:%' ORDER BY id").toArray().map((r) => r.id);
+      expect(ids).toHaveLength(2);
+      expect(new Set(ids.map((id) => id.split(":").slice(0, 2).join(":"))).size).toBe(1);
+    });
+  });
+
+  it("asks again with the same key after an operation timeout, and never declines", async () => {
+    // The provider takes the money, then never answers: the attempt times out (5 s). Whether the
+    // card was charged is unknown, so the Payment retries the same attempt instead of failing it,
+    // which would let the Order's next attempt charge the card again under a new key.
+    const orderId = "op-timeout";
+    await setPace(orderId, 0, 0);
+    provider.hangOnce.add(`chargeCard:${orderId}:1`);
+    await checkout(orderId, "4242");
+    const view = await orderIn(orderId, "confirmed", 30_000);
+    expect(view.root.value).toBe("confirmed");
+    const payment = await viewOf(payments.getByName(orderId));
+    expect(payment.journal.map((e) => `${e.kind} ${JSON.stringify(e.to)}`)).toContain('transition "retrying"');
+    expect(payment.journal.some((e) => JSON.stringify(e.to) === '"declined"')).toBe(false);
+    expect([...provider.outcomes.keys()].filter((key) => key.startsWith(`chargeCard:${orderId}:`))).toEqual([`chargeCard:${orderId}:1`]);
+    expect(payment.root.context.chargeId).toBe((provider.outcomes.get(`chargeCard:${orderId}:1`) as { value?: string }).value);
+  });
+
+  it("doesn't count time held for the clock against the operation timeout", async () => {
+    // A 6 s pace holds every provider call longer than the 5 s timeout.
+    const orderId = "held";
+    await setPace(orderId, 0, 6_000);
+    await checkout(orderId, "4242");
+    const view = await orderIn(orderId, "confirmed", 30_000);
+    expect(view.root.value).toBe("confirmed");
+    const payment = await viewOf(payments.getByName(orderId));
+    expect(payment.journal.some((e) => JSON.stringify(e.to) === '"retrying"')).toBe(false);
+  });
+});
+
 describe("retention", () => {
   /** Refund a paid order, then pretend it finished 31 days ago and crash it, so `expire` is overdue on the next start. */
   async function refundedLongAgo(orderId: string, orderPace: number) {

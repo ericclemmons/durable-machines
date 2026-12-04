@@ -2,8 +2,8 @@
 
 ## 0.5.0
 
-- `operations`: an invoked actor can run as a `durability` operation, with a per-attempt timeout, its result read back after eviction, and an optional `fallback` (the last result, then a default). Each try is its own operation (`<idempotencyKey>:<try>`); the idempotency key the service sees (`<name>:<objectId>` by default) stays the same across tries. `run` may return an Effect.
-- The checkout's `chargeCard` and `refundCharge` are operations. The pretend provider honours idempotency keys, so card `0119`'s lost first answer no longer means a second charge.
+- `operations`: an invoked actor can run as a `durability` operation, with its result read back after eviction. `idempotencyKey` is required: what the service sees, the same on every try. Each try is its own operation (`<idempotencyKey>:<input.try>`), so the machine owns retries. `timeoutMs` doesn't count time in `hold` (the debugger clock); timeouts count against `retries` (default 1) and fail with `OperationTimeout`. Optional `retryable`, `concurrency` (an Effect semaphore, taken before the timeout starts) and `fallback: { value, when? }` (reads only; last result per idempotency key). `run` may return an Effect. `reset()` purges operations and last-known values.
+- The checkout's `chargeCard` and `refundCharge` are operations. A timeout leaves the outcome unknown, so the Payment asks again with the same key until the provider answers, and never declines on one. The pretend provider honours idempotency keys.
 
 ## 0.4.0
 
