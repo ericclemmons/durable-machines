@@ -166,7 +166,9 @@ export function useObjectState(owner: string, point: Point | undefined, extra?: 
   // At an event of this object: the state just before it, to show what it changed.
   const rebuilt = pointEntry && stateAt(owner, view, { owner, seq: pointEntry.seq - 1, at: pointEntry.at });
   const prior = pointEntry && state.exact ? (snapshotBefore(owner, pointEntry.seq) ?? (rebuilt?.exact ? rebuilt : undefined)) : undefined;
-  return { value: state.root.value, json, before: prior ? jsonOf(prior, false) : undefined, exact: state.exact, missing: false };
+  // Before its first entry the object didn't exist: everything in it is new.
+  const before = prior === "not-created" ? {} : prior ? jsonOf(prior, false) : undefined;
+  return { value: state.root.value, json, before, exact: state.exact, missing: false };
 }
 
 /** The body of a State section: the JSON, or what the event changed in it. */
@@ -176,7 +178,7 @@ export function StateBody({ state, children }: { state: ReturnType<typeof useObj
       {children}
       {!state.exact && (
         <Text size="xs" variant="secondary">
-          This event is from before the page loaded: state values are as of the event, context is live.
+          The object's history can't rebuild this point (yet): state values are as of the event, context may be live.
         </Text>
       )}
       {state.missing ? (

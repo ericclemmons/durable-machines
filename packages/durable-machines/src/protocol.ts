@@ -32,7 +32,27 @@ export type JournalEntry = {
    * Absent in entries written before it existed.
    */
   changes?: Record<string, { before?: unknown; after?: unknown }>;
+  /**
+   * The cross-object message this entry is about: on `sent`, the id of the message queued;
+   * on the receiver, the id of the message that caused it. Same id on both sides.
+   */
+  messageId?: string;
+  /** The trace this entry belongs to: the id of the event that started the chain, carried by every message it causes. */
+  traceId?: string;
+  /** On `sent`: the `seq` of the transition whose action queued the message. */
+  cause?: number;
+  /**
+   * The RFC 6902 patch from the object's state after this entry back to the state before it.
+   * Kept in the server's journal for `history.at(seq)`; clients don't get it.
+   */
+  undo?: JsonPatch;
 };
+
+/** An RFC 6902 JSON Patch. */
+export type JsonPatch = Array<{ op: "add" | "remove" | "replace"; path: string; value?: unknown }>;
+
+/** An object as it was right after journal entry `seq`. `root` is null before the object was created. */
+export type ObjectState = { seq: number; root: ActorView | null; children: ActorView[] };
 
 export type ActorView = {
   id: string;
@@ -96,5 +116,8 @@ export type ClockSettings = { playing: boolean; pace: number };
 export type ClockState = ClockSettings & { parked: Parked[] };
 export type ClockFrame = { type: "clock"; state: ClockState };
 
-/** Metadata the outbox attaches to every cross-object message. */
-export type Envelope = { messageId: string; from: string };
+/**
+ * Metadata the outbox attaches to every cross-object message. `traceId` is passed on from
+ * the event that caused the message; messages sent before it existed don't have one.
+ */
+export type Envelope = { messageId: string; from: string; traceId?: string };

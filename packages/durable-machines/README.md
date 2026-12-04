@@ -5,7 +5,7 @@ Put an [XState v6](https://stately.ai/docs) machine in a Cloudflare Durable Obje
 **[Docs and live demo](https://durable-machines.ericclemmons.workers.dev/)**
 
 ```sh
-npm install durable-machines xstate@beta agents effect durability
+npm install durable-machines xstate@beta agents effect
 ```
 
 ```ts
@@ -49,6 +49,15 @@ await env.Transfer.getByName("t-42").send({ type: "transfer.cleared" });
 | `durable-machines/protocol` | Types for the WebSocket protocol clients use |
 | `durable-machines/clock` | A debugger clock that holds messages until you step |
 | `durable-machines/graph` | Checks that a machine's diagram shows every transition, and reads the conditions on each one |
+
+## Upgrading to 0.2
+
+- **The journal keeps 30 days.** Older entries are trimmed once a day. Keep more with `journal: { maxAgeMs }`, or move them to R2 with `journal: { cold: r2JournalStorage(bucket, ctx) }`.
+- **The journal is a `durability` log.** It lives in new `durability_log_*` tables. On its first start, an object moves its old `xstate_journal` table there and drops it. Entries from before the move can't be rewound.
+- **`history` is an instance property.** Call `machine.history({ before, limit })` as before; `machine.history.at(seq)` is new and rebuilds the object as of an entry.
+- **`durability` is a dependency.** If your app uses `durability` too, it must resolve to the same copy (same major version): two copies in one Worker throw "Another copy of durability is already attached". Check with `pnpm why durability` (or `npm ls durability`).
+
+See [CHANGELOG.md](./CHANGELOG.md).
 
 > Early work. The API will change. XState v6 is in beta, and this package tracks it.
 

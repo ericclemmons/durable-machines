@@ -61,7 +61,7 @@ async function command(orderId: string, event: OrderEvent) {
   return (await response.json()) as { ok: boolean; value?: unknown; error?: string };
 }
 
-/** Work an object still has in flight: pending durability calls and alarms (timers), and outbox messages. */
+/** Work an object still has in flight: pending durability calls, a pending `wake` (a timer), and outbox messages. The daily `prune` alarm is always pending. */
 function inFlight(stub: DurableObjectStub<Order | Payment>) {
   return runInDurableObject(stub, async (o: Order | Payment, state) => {
     // Restoring reattaches invokes to their durable calls.
@@ -71,7 +71,7 @@ function inFlight(stub: DurableObjectStub<Order | Payment>) {
       sql.exec("SELECT name FROM sqlite_master WHERE name = ?", table).toArray().length
         ? sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} ${where}`).one().n
         : 0;
-    return count("durability_calls", "WHERE status = 'pending'") + count("durability_alarms", "WHERE status = 'pending'") + count("xstate_outbox");
+    return count("durability_calls", "WHERE status = 'pending'") + count("durability_alarms", "WHERE status = 'pending' AND name = 'wake'") + count("xstate_outbox");
   });
 }
 

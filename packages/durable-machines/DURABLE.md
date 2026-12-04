@@ -47,11 +47,12 @@ turn of its own.
 | `enqueueRootEvent` | In-memory mailbox, drained in the same turn. |
 | `scheduleTimer` | `Map<"${address}:${JSON.stringify(timer)}", { address, timer, at }>`, saved with the checkpoint. A key already in the map keeps its deadline (restore must not extend it). |
 | `cancelTimer` / `cancelAllTimers` | Delete from the map. |
-| (wake) | One Lifecycle job `xstate-wake` at the earliest `at`. When it runs, each due timer becomes `{ type: "xstate.timer", ...timer }`: `transition()` for the root, `deliverEvent(ref, ref, event)` for a child found with `getActorRef(state, address)`. A child that is gone is skipped. |
+| (wake) | One durability alarm `wake` (channel `xstate`) at the earliest `at`. When it runs, each due timer becomes `{ type: "xstate.timer", ...timer }`: `transition()` for the root, `deliverEvent(ref, ref, event)` for a child found with `getActorRef(state, address)`. A child that is gone is skipped. |
 | `deadLetter` | Journaled as `rejected`; the reason and schema issues are returned by `send()`. The `unhandled` entry inspection reports for the same event is dropped. |
-| `deliver()` (host API) | Recorded, then `lifecycle.jobs.push` inside the turn's `transactionSync` (rows insert synchronously). Journaled as `sent` right after the root transition whose action called it (`executeAction` marks the root's actions), ahead of child transitions its earlier effects caused. A successful delivery writes no entry; its commit frame still goes out so clients drop the outbox item. |
+| `deliver()` (host API) | Recorded, then an `xstate_outbox` row in the turn's transaction. After the commit, a durability operation (`deliver`, channel `xstate`) sends it; boot registers unsent rows again. Journaled as `sent` right after the root transition whose action called it (`executeAction` marks the root's actions), ahead of child transitions its earlier effects caused. A successful delivery writes no entry; its commit frame still goes out so clients drop the outbox item. |
 | `inspect` option | Same `JournalEntry` records and `ActorView`s as before. Actors are keyed by address. A timer firing is journaled as the event it delivers (`xstate.after`, `xstate.timeout.state`). |
-| `startActor`, `stopActor`, `terminateActor`, `sendEvent`, `runLogic` | Not implemented: local behavior. Children are co-located and embedded in the checkpoint. |
+| `runLogic` | An async actor whose `src` names a handler of the `durable` option's `Durability` runs as that operation: after `afterCommit()`, keyed `src:` + input with sorted keys, result read back by `getResult` and lifecycle events. Any other `src` runs `exec()` in place. |
+| `startActor`, `stopActor`, `terminateActor`, `sendEvent` | Not implemented: local behavior. Children are co-located and embedded in the checkpoint. |
 
 ## Creation, journal table
 
@@ -62,12 +63,27 @@ turn of its own.
   the first checkpoint, and an `xstate.reset` frame goes to clients. The event itself is not
   sent to the machine; the journal shows `xstate.init` from the sender. A repeat is acknowledged
   as a duplicate. `reset()` deletes the input too, so the object waits to be created again.
-- Every journal entry is appended to `xstate_journal (seq, at, entry)` in the turn's
-  `transactionSync`. Entries recorded during a turn stay unsaved until then, so `sent`
-  entries can be placed after their transition and renumbered. The view keeps the last
-  `journalSize`; `history({ before, limit })` (also on `MachineCallables`) pages through the table.
-  `journalRetentionDays` runs a daily `xstate-prune-journal` job. A journal saved inline by an
-  older version moves into the table on boot.
+- Every journal entry is appended to a `durability` `DurabilityLog` (channel
+  `durable-machines.journal`) in the turn's `transactionSync`, with its `undo` JSON Patch (state
+  after → state before), and the `xstate:journal` head (newest seq, log offset of seq 1, newest
+  state) moves with it. `DurabilityLog.append` writes in its own nested `transactionSync` before
+  its first `await`, so it joins the turn's. Entries recorded during a turn stay unsaved until
+  then, so `sent` entries can be placed after their transition and renumbered, and seqs stay
+  gapless (a seq's offset is `base + seq - 1`). The view keeps the last `journalSize`;
+  `history({ before, limit })` pages through the log and `history.at(seq)` applies undo patches
+  from the head down to `seq` (both also on `MachineCallables`, as `history` and `at`). Undo
+  patches are per entry: `#onInspect` keeps a running state, and the turn's last entry also
+  carries whatever the running state missed, measured against the checkpoint. The daily
+  durability alarm `prune` (`every(DAY)`, channel `xstate`) runs `log.trim()` (30 days by
+  default; `journal.cold` flushes instead of deleting). durability owns the physical alarm: the
+  log, the machine's alarms and sends, and the host's own `Durability` share one scheduler, and
+  Lifecycle has no jobs. A journal from an older version (the `xstate_journal`
+  table, or inline in the checkpoint) moves into the log on boot, renumbered without gaps.
+- Every row carries the turn's `traceId` (the envelope's, else the `traceId` option's, else a
+  new UUID; timers keep the trace that set them, kicked turns continue the last one) and, for
+  rows from the envelope's sender, its `messageId`. `deliver()` puts both in the envelope, and
+  `sent` rows get `cause`, the seq of the transition that queued them. Each saved row is also
+  `console.log`ged as a wide event (`wideEvent()`).
 - An object loaded by ID without a name (Data Studio, the local explorer) aborts itself once that
   call ends, so the next call by name gets a named copy (workerd#8537). `classify()` treats
   that error and `.durableObjectReset` as retryable. `restartIfNameless()` is exported for

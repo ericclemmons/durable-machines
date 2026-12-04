@@ -241,9 +241,11 @@ export function EventPanel({
                       ) : null}
                       {e.detail && <span className="truncate">{e.detail}</span>}
                     </span>
-                    {isPinned && (Object.keys(payload).length > 0 || e.source !== "external") && (
+                    {isPinned && (Object.keys(payload).length > 0 || e.source !== "external" || e.messageId || e.traceId) && (
                       <span className="grid gap-0.5 rounded-md bg-kumo-recessed px-2 py-1.5">
                         {e.source !== "external" && <span className="font-mono text-[11px] text-kumo-subtle">from {e.source}</span>}
+                        {e.messageId && <span className="truncate font-mono text-[11px] text-kumo-subtle" title={e.messageId}>message {e.messageId}</span>}
+                        {e.traceId && <span className="truncate font-mono text-[11px] text-kumo-subtle" title={e.traceId}>trace {e.traceId}</span>}
                         {Object.keys(payload).length > 0 && <JsonView value={payload} className="max-h-48" />}
                       </span>
                     )}

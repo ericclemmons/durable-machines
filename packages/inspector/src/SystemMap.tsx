@@ -93,14 +93,34 @@ export function focusOf(
   if (!prefix) return undefined;
   if (e.kind !== "transition") return { ids: [prefix] };
   const { called, replied } = servicesOf(e, definitionOf(view, e.actor), services);
-  const sender = replied ? undefined : partOf(e.source);
-  const sent = view?.journal.find((x) => x.seq === at.seq + 1 && x.kind === "sent");
-  const receivers = [...called.map((c) => c.part), replied?.part, sent?.target && partOf(sent.target)];
+  // The wire it came in on: the object whose `sent` entry has the same message id.
+  const sender = replied ? undefined : partOf(senderOf(views, e) ?? e.source);
+  const sent = sentBy(view, e);
+  const receivers = [...called.map((c) => c.part), replied?.part, ...sent.map((x) => x.target && partOf(x.target))];
   const wires = [
     ...(sender && sender !== prefix && sender !== own ? [`wire:${sender}→${prefix}`, `wire:${sender}→${own}`] : []),
     ...receivers.flatMap((r) => (r && r !== prefix && r !== own ? [`wire:${prefix}→${r}`, `wire:${own}→${r}`] : [])),
   ];
   return { ids: [`whole:${prefix}`, ...new Set(wires)], open: prefix };
+}
+
+/** The object that sent the message `entry` handled, found by message id. */
+function senderOf(views: ReadonlyMap<string, MachineView>, entry: JournalEntry) {
+  if (!entry.messageId) return undefined;
+  for (const [owner, v] of views) if (v.journal.some((x) => x.kind === "sent" && x.messageId === entry.messageId)) return owner;
+  return undefined;
+}
+
+/**
+ * The messages a transition queued: the `sent` entries whose `cause` is its seq. Journals from
+ * before `cause` existed have only order to go on: the `sent` entry right after it.
+ */
+function sentBy(view: MachineView | undefined, entry: JournalEntry): JournalEntry[] {
+  const journal = view?.journal ?? [];
+  const caused = journal.filter((x) => x.kind === "sent" && x.cause === entry.seq);
+  if (caused.length || journal.some((x) => x.cause !== undefined)) return caused;
+  const next = journal.find((x) => x.seq === entry.seq + 1 && x.kind === "sent");
+  return next ? [next] : [];
 }
 
 const pointKey = (point: Point | undefined) => (point ? `${point.owner}#${point.seq}` : "live");
@@ -237,7 +257,8 @@ export function SystemMap({
         const { called, replied } = servicesOf(entry, definition, services);
         for (const s of [...called, ...(replied ? [replied] : [])]) hotWire.add(`${machine}→${s.part}|${s.label}`).add(`${own}→${s.part}|${s.label}`);
       }
-      const from = partOf(entry.source);
+      // The wire its message came in on, matched by message id.
+      const from = partOf(senderOf(views, entry) ?? entry.source);
       if (from && from !== own) hotWire.add(`${from}→${own}|${entry.event.type}`);
     }
     if (entry.kind === "sent" && entry.target) {
