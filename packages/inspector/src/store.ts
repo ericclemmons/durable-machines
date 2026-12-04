@@ -10,6 +10,7 @@ import {
   type MachineCommit,
   type MachineReset,
   type MachineView,
+  type ObjectState,
 } from "durable-machines/protocol";
 import { formatValue } from "./graph";
 
@@ -47,28 +48,45 @@ const forgetArrivals = (key: string) => {
   for (const k of arrival.keys()) if (k.startsWith(`${key}#`)) arrival.delete(k);
 };
 
-// What each object looked like right after a journal entry, captured as commits
-// arrive. Entries from before the page loaded have no snapshot.
+// What each object looked like right after a journal entry. The object rebuilds it on the
+// server (`history.at(seq)`, the `at` callable) from its newest state and the entries' undo
+// patches, so it works for entries from before the page loaded, and after a reload.
+// Answers are cached: an entry's state never changes. null: asked, or the object can't rebuild it.
 export type Snapshot = Pick<MachineView, "root" | "children">;
-const snapshots = new Map<string, Snapshot>();
-const SNAPSHOT_LIMIT = 3000;
-function remember(key: string, seq: number, view: MachineView) {
-  snapshots.set(`${key}#${seq}`, { root: view.root, children: view.children });
-  const [oldest] = snapshots.keys();
-  if (snapshots.size > SNAPSHOT_LIMIT && oldest !== undefined) snapshots.delete(oldest);
-}
-export const snapshotAfter = (key: string, seq: number) => snapshots.get(`${key}#${seq}`);
+const states = new Map<string, Snapshot | null>();
+const STATE_LIMIT = 3000;
 
-/** The object just before the commit that wrote entry `seq`, if the page saw it. */
-export function snapshotBefore(key: string, seq: number) {
-  const after = snapshotAfter(key, seq);
-  if (!after) return undefined;
-  for (let s = seq - 1; s >= Math.max(0, seq - 200); s--) {
-    const snap = snapshotAfter(key, s);
-    if (snap && snap !== after) return snap;
-  }
+function forgetStates(key: string) {
+  for (const k of states.keys()) if (k.startsWith(`${key}#`)) states.delete(k);
+}
+
+/**
+ * The object right after entry `seq`, if known yet. The newest entry's is the live view.
+ * Anything else is asked for once; the views update when it arrives.
+ */
+export function snapshotAfter(key: string, seq: number): Snapshot | undefined {
+  const view = views.get(key);
+  if (view && view.journal.at(-1)?.seq === seq) return { root: view.root, children: view.children };
+  const k = `${key}#${seq}`;
+  if (states.has(k)) return states.get(k) ?? undefined;
+  if (!callers.has(key)) return undefined;
+  states.set(k, null);
+  const [oldest] = states.keys();
+  if (states.size > STATE_LIMIT && oldest !== undefined) states.delete(oldest);
+  callOn(key, "at", [seq])
+    .then((answer) => {
+      const state = answer as ObjectState | null;
+      if (!state?.root || !states.has(k)) return;
+      states.set(k, { root: state.root, children: state.children });
+      emit();
+    })
+    // An object without `at` (an older version) keeps the journal's rebuilt state.
+    .catch(() => {});
   return undefined;
 }
+
+/** The object just before entry `seq`: right after the one before it. */
+export const snapshotBefore = (key: string, seq: number) => (seq > 1 ? snapshotAfter(key, seq - 1) : undefined);
 
 /** Old journals have `delivered` where new ones have `sent`: the inspector reads both as `sent`. */
 const normalize = (entries: ReadonlyArray<JournalEntry>): JournalEntry[] => entries.map((e) => (e.kind === "delivered" ? { ...e, kind: "sent" } : e));
@@ -135,9 +153,8 @@ export const viewStore = {
     const view = normalizeView(raw);
     views.set(key, view);
     forgetArrivals(key);
+    forgetStates(key);
     older.delete(key);
-    const last = view.journal.at(-1);
-    if (last) remember(key, last.seq, view);
     emit();
   },
   commit(key: string, frame: MachineCommit) {
@@ -147,10 +164,7 @@ export const viewStore = {
     logEntries(key, view.machineId, entries);
     const next = apply(key, view, frame, entries);
     views.set(key, next);
-    for (const entry of entries) {
-      remember(key, entry.seq, next);
-      arrival.set(`${key}#${entry.seq}`, ++arrivals);
-    }
+    for (const entry of entries) arrival.set(`${key}#${entry.seq}`, ++arrivals);
     emit();
   },
   delete(key: string) {

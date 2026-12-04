@@ -176,7 +176,7 @@ export function StateBody({ state, children }: { state: ReturnType<typeof useObj
       {children}
       {!state.exact && (
         <Text size="xs" variant="secondary">
-          This event is from before the page loaded: state values are as of the event, context is live.
+          The object's history can't rebuild this point (yet): state values are as of the event, context may be live.
         </Text>
       )}
       {state.missing ? (
