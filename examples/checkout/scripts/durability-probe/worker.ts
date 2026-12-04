@@ -1,11 +1,11 @@
 // The Worker that scripts/durability-probe.ts runs in Miniflare: the checkout's objects, a
 // provider the probe counts, and meters on each object's storage.
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import { createAsyncLogic, type EventFromLogic } from "xstate";
 import { DurableMachine } from "durable-machines";
 import type { Envelope } from "durable-machines/protocol";
 import { paymentMachine } from "../../src/machines/payment";
-import { Order as CheckoutOrder, Payment as CheckoutPayment, type ProviderRequest } from "../../src/worker/objects";
+import { Order as CheckoutOrder, Payment as CheckoutPayment, paymentProvider } from "../../src/worker/objects";
 
 type ProbeEnv = Env & { PROVIDER: Fetcher };
 type Call = "charge" | "refund";
@@ -46,6 +46,17 @@ function meter(ctx: DurableObjectState) {
     m.setAlarm++;
     return setAlarm.apply(this, args);
   };
+  // durability writes its alarm inside storage.transaction(): count those too.
+  const transaction = storage.transaction;
+  storage.transaction = function (this: DurableObjectStorage, closure: (txn: DurableObjectTransaction) => Promise<unknown>) {
+    return transaction.call(this, (txn) => {
+      const set = txn.setAlarm;
+      const del = txn.deleteAlarm;
+      txn.setAlarm = (...args: Parameters<typeof set>) => (m.setAlarm++, set.apply(txn, args));
+      txn.deleteAlarm = (...args: Parameters<typeof del>) => (m.deleteAlarm++, del.apply(txn, args));
+      return closure(txn);
+    });
+  } as typeof storage.transaction;
   const deleteAlarm = storage.deleteAlarm;
   storage.deleteAlarm = function (...args: Parameters<typeof deleteAlarm>) {
     m.deleteAlarm++;
@@ -70,8 +81,9 @@ function report(ctx: DurableObjectState) {
   );
   const sqlRows = Object.values(statements).reduce((sum, s) => sum + s.rowsWritten, 0);
   // Read after the totals, so these reads don't count.
-  const jobs = ctx.storage.sql.exec<{ id: string; fn: string }>("SELECT id, fn FROM cf_agents_jobs").toArray();
-  const hasCalls = ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE name = 'durability_calls'").toArray().length > 0;
+  const has = (table: string) => ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE name = ?", table).toArray().length > 0;
+  const jobs = has("cf_agents_jobs") ? ctx.storage.sql.exec<{ id: string; fn: string }>("SELECT id, fn FROM cf_agents_jobs").toArray() : [];
+  const hasCalls = has("durability_calls");
   const calls = hasCalls ? ctx.storage.sql.exec("SELECT id, status, attempt FROM durability_calls").toArray() : [];
   return { rowsWritten: sqlRows + m.kv, sqlRows, kvWrites: m.kv, setAlarm: m.setAlarm, deleteAlarm: m.deleteAlarm, statements, jobs, calls };
 }
@@ -95,6 +107,10 @@ export class Order extends CheckoutOrder {
   }
 }
 
+// The Payment's provider calls go to the probe, which counts them.
+paymentProvider.call = (call, { orderId = "", card, tries, idempotencyKey, signal }) =>
+  callProvider(workerEnv as ProbeEnv, orderId, call, { card, tries, idempotencyKey }, signal);
+
 /** This branch's Payment: provider calls are durability operations. */
 export class Payment extends CheckoutPayment {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -102,16 +118,12 @@ export class Payment extends CheckoutPayment {
     super(ctx, env);
   }
 
-  protected override provider(call: Call, { card, tries, idempotencyKey, signal }: ProviderRequest) {
-    return callProvider(this.env as ProbeEnv, this.ctx.id.name ?? "", call, { card, tries, idempotencyKey }, signal);
-  }
-
   metrics() {
     return report(this.ctx);
   }
 }
 
-/** The Payment on `main` (b1bb9b4), unchanged but for the provider: invokes run in memory and restart after a restore. */
+/** The Payment on `main`, unchanged but for the provider: invokes run in memory and restart after a restore. The "before" bundle runs it on main's DurableMachine. */
 export class LegacyPayment extends DurableObject<Env> {
   readonly machine: DurableMachine<typeof paymentMachine>;
 

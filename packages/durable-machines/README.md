@@ -5,7 +5,7 @@ Put an [XState v6](https://stately.ai/docs) machine in a Cloudflare Durable Obje
 **[Docs and live demo](https://durable-machines.ericclemmons.workers.dev/)**
 
 ```sh
-npm install durable-machines xstate@beta agents effect
+npm install durable-machines xstate@beta agents effect durability
 ```
 
 ```ts

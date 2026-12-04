@@ -1,12 +1,7 @@
 import { RpcTarget, type DurableObject } from "cloudflare:workers";
-import {
-  Lifecycle,
-  LifecycleCapability,
-  type DurableObjectCapability,
-  type LifecycleJobContext,
-  type LifecycleJobOutcome,
-} from "agents/lifecycle";
+import { Lifecycle, LifecycleCapability, type DurableObjectCapability } from "agents/lifecycle";
 import { WebSockets } from "agents/websockets";
+import { Durability, DurabilityAlarms, RetryAfterError, every, type DurableCall, type DurableNamedAlarm, type DurableOperation } from "durability";
 import { Effect, Exit, Predicate } from "effect";
 import {
   deliverEvent,
@@ -24,6 +19,7 @@ import {
 } from "xstate";
 import { createDurable, type DurableCheckpoint, type DurableExecution, type DurableExecutionAdapter, type DurableSnapshot } from "xstate/durable";
 import { callDurableObject, restartIfNameless } from "./do-call.ts";
+import { awaitResult, operationKey, operationOf, type DurableOperations, type Operation } from "./durability.ts";
 import { formatCoverage, graphCoverage } from "./graph-coverage.ts";
 import type {
   ActorView,
@@ -44,9 +40,10 @@ import type {
 const STORAGE_KEY = "xstate:actor";
 const INPUT_KEY = "xstate:input";
 const CLOCK_KEY = "xstate:clock";
-const WAKE_JOB = "xstate-wake";
-const PRUNE_JOB = "xstate-prune-journal";
-// A parked outbox job waits this far out until the clock releases it.
+const PRUNE_KEY = "xstate:prune";
+// The durability channel of the machine's own wake, prune and outbox work.
+const CHANNEL = "xstate";
+// A parked outbox message waits this far out until the clock releases it.
 const PARKED_FOR = 365 * 24 * 3600_000;
 const DAY = 24 * 3600_000;
 const INBOX_SIZE = 500;
@@ -54,6 +51,7 @@ const INBOX_SIZE = 500;
 // eviction it starts the object again, and restoring restarts the child.
 const RESUME_MS = 10_000;
 const OVERLOAD_LIMIT = 8;
+const DELIVER_ATTEMPTS = 5;
 
 /** A logical timer the adapter accepted, with the absolute deadline it accepted. */
 type Timer = { address: string; timer: TimerKey; at: number };
@@ -70,6 +68,9 @@ type Saved = {
 type Legacy = Omit<Saved, "checkpoint" | "timers"> & { snapshot: unknown };
 type Delivery = { binding: string; name: string; event: AnyEvent; envelope: Envelope };
 type Outgoing = { id: string; delivery: Delivery; time: number; parked: boolean };
+/** The machine's durability alarms: `prune` only with `journalRetentionDays`. */
+type Alarms = { wake: DurableNamedAlarm; prune?: DurableNamedAlarm; alarm(info?: AlarmInvocationInfo): Promise<void> };
+type OutboxRow = { id: string; delivery: string; time: number; parked: number };
 type Receiver = { send(event: AnyEvent, envelope?: Envelope): Promise<SendResult> };
 
 const isReceivers = (value: unknown): value is { getByName(name: string): Receiver } =>
@@ -123,6 +124,13 @@ export type DurableMachineOptions<TLogic extends AnyStateMachine> = Implementati
     pace?: number;
     /** The debugger clock. While it is paused, hops park there until released. */
     park?: (request: ParkRequest) => Promise<ParkResult>;
+    /**
+     * A `Durability` instance whose handlers implement invoked actors. An invoke whose
+     * `src` names one of its handlers runs as that durable operation instead of in memory:
+     * registered once the state that invoked it is stored, keyed by `src` and input, and
+     * reattached by that key after a restart. Its result or error goes to `onDone` or `onError`.
+     */
+    durable?: DurableOperations;
   };
 
 /**
@@ -134,11 +142,13 @@ export type DurableMachineOptions<TLogic extends AnyStateMachine> = Implementati
  *   writes the checkpoint, journal entries, inbox ids, outbox jobs and the timer wake job.
  * - Appends every journal entry to the `xstate_journal` table; `history()` pages through it.
  * - `after` and `timeout` timers are `scheduleTimer` calls, kept as absolute
- *   deadlines and woken by one Lifecycle job at the earliest.
- * - `deliver()` is a transactional outbox: the message is queued as a Lifecycle job
- *   in the same SQLite transaction as the snapshot that produced it, and journaled as
- *   `sent` right after the transition that queued it. Receivers deduplicate by
- *   message id, so retries are effectively once.
+ *   deadlines and woken by one durability alarm at the earliest.
+ * - `deliver()` is a transactional outbox: the message is written to `xstate_outbox`
+ *   in the same SQLite transaction as the snapshot that produced it, then sent by a
+ *   durability operation, and journaled as `sent` right after the transition that
+ *   queued it. Receivers deduplicate by message id, so retries are effectively once.
+ * - durability owns the object's alarm. The machine installs `alarm()` on a host that
+ *   doesn't define one; a host that does must call `machine.alarm()`.
  * - Delivery follows the Durable Object error guidance: fresh stub per attempt,
  *   backoff on `.retryable`, no hammering on `.overloaded`. A message that cannot
  *   be delivered goes back into the machine as `outbox.failed`.
@@ -153,6 +163,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   /** Serves `/agents/*` WebSocket connections: clients get the view on connect, then commits. */
   readonly webSockets: WebSockets;
   readonly #definitions: Record<string, unknown>;
+  readonly #sender: { deliver: DurableOperation<(call: DurableCall<string>) => Promise<void>> };
+  readonly #alarms: Alarms;
   #durable: DurableExecution<TLogic> | undefined;
   #state: DurableSnapshot<TLogic> | undefined;
   #generation = 0;
@@ -181,6 +193,10 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   #rejection: string | undefined;
   #source: string | undefined;
   #wakeAt: number | undefined;
+  /** Whether `#wakeAt` is what durability has. False after a boot, so the first save arms it again. */
+  #wakeKnown = false;
+  /** Outbox rows a turn settled: deleted with its checkpoint. */
+  #settled: string[] = [];
   #restoring = false;
   #sentSeq = 0;
   #prints = new Map<string, string>();
@@ -211,6 +227,22 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     this.#env = env;
     this.#clock = { playing: true, pace: options.pace ?? 0 };
     this.webSockets = new WebSockets({ state: this, callables: new MachineCallables(this) });
+    // Joins the object's one durability scheduler, which the host's own Durability instances share.
+    this.#sender = new Durability({
+      context: ctx,
+      channel: CHANNEL,
+      handlers: { deliver: (call: DurableCall<string>) => this.#deliver(call) },
+      // Overloaded receivers don't count against DELIVER_ATTEMPTS; #deliver dead-letters before the last attempt fails.
+      retries: { maxAttempts: DELIVER_ATTEMPTS + OVERLOAD_LIMIT, delay: (attempt) => Math.min(10_000, 250 * 2 ** (attempt - 1)) },
+    });
+    const wake = () => this.#wake();
+    this.#alarms = (
+      options.journalRetentionDays === undefined
+        ? new DurabilityAlarms({ context: ctx, channel: CHANNEL, handlers: { wake } })
+        : new DurabilityAlarms({ context: ctx, channel: CHANNEL, handlers: { wake, prune: every(DAY, () => this.#prune()) } })
+    ) as Alarms;
+    // Lifecycle leaves an existing `alarm` alone, and with no jobs never writes the alarm.
+    if (!("alarm" in host)) Object.defineProperty(host, "alarm", { value: (info?: AlarmInvocationInfo) => this.alarm(info), configurable: true });
     this.#host = Lifecycle.install(restartIfNameless(host, ctx)).use(this).use(this.webSockets);
     this.#definitions = Object.fromEntries(
       [[logic.id, logic] as const, ...Object.entries(options.children ?? {})].map(([key, machine]) => [key, machineToJSON(machine)]),
@@ -227,6 +259,13 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       this.#markSent();
     });
     await this.#drain();
+  }
+
+  /** The object's alarm: runs the due work of every durability helper on it, the machine's and the host's. */
+  async alarm(info?: AlarmInvocationInfo): Promise<void> {
+    // Start first: restoring reattaches invokes to the durable operations this alarm may finish.
+    await this.start();
+    await this.#alarms.alarm(info);
   }
 
   /** Add another Lifecycle capability to the object. Call it before the object starts. */
@@ -394,7 +433,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     if (!settings.playing) return;
     for (const resume of this.#holds.values()) resume();
     this.#holds.clear();
-    for (const job of this.#parkedJobs()) await this.lifecycle.jobs.reschedule(job.id, Date.now() + settings.pace);
+    await this.#unpark(this.#parkedIds(), Date.now() + settings.pace);
     this.#commit();
   }
 
@@ -407,7 +446,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       resume();
       return true;
     }
-    const released = await this.lifecycle.jobs.reschedule(token, Date.now());
+    const released = await this.#unpark([token], Date.now());
     if (released) this.#commit();
     return released;
   }
@@ -422,8 +461,24 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     if (!result?.parked) await this.release(request.token);
   }
 
-  #parkedJobs() {
-    return this.lifecycle.jobs.list().filter((job) => job.fn === "deliver" && job.time > Date.now() + PARKED_FOR / 2);
+  #parkedIds() {
+    return this.lifecycle.storage.sql
+      .exec<{ id: string }>("SELECT id FROM xstate_outbox WHERE parked = 1")
+      .toArray()
+      .map((row) => row.id);
+  }
+
+  /** Send parked messages at `time`. True when any was parked. */
+  async #unpark(ids: string[], time: number) {
+    const { sql } = this.lifecycle.storage;
+    const released = ids.filter((id) => sql.exec("UPDATE xstate_outbox SET time = ?, parked = 0 WHERE id = ? AND parked = 1", time, id).rowsWritten > 0);
+    await Promise.all(released.map((id) => this.#sendLater(id)));
+    return released.length > 0;
+  }
+
+  /** Register the durability operation that sends outbox row `id`. A failure leaves the row for the next boot. */
+  #sendLater(id: string) {
+    return this.#sender.deliver({ id, payload: id }).catch((error: unknown) => console.error("DurableMachine: outbox send not registered", id, error));
   }
 
   /** Discard the actor and its whole journal, then start a fresh one. With `createdBy`, wait to be created again. */
@@ -431,11 +486,11 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     await this.start();
     await this.lifecycle.ready();
     await this.#exclusive(async () => {
-      for (const job of this.lifecycle.jobs.list()) await this.lifecycle.jobs.cancel(job.id);
+      // Sends already registered find no row and stop.
+      this.lifecycle.storage.sql.exec("DELETE FROM xstate_outbox");
       this.lifecycle.storage.kv.delete(STORAGE_KEY);
       this.lifecycle.storage.kv.delete(INPUT_KEY);
       this.lifecycle.storage.sql.exec("DELETE FROM xstate_journal");
-      this.#wakeAt = undefined;
       await this.#boot();
       this.#save();
     });
@@ -476,26 +531,36 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     throw new Error("Machine state is read-only. Send an event instead.");
   }
 
-  async onJob({ job }: LifecycleJobContext): Promise<LifecycleJobOutcome> {
-    if (job.fn === "prune-journal") {
-      const days = this.#options.journalRetentionDays;
-      if (days === undefined) return;
-      this.lifecycle.storage.sql.exec("DELETE FROM xstate_journal WHERE at < ?", Date.now() - days * DAY);
-      return { rescheduleAt: Date.now() + DAY };
-    }
-    if (job.fn === "wake") {
-      this.#wakeAt = undefined;
-      await this.#exclusive(() => this.#transact(() => this.#fireTimers()));
-      await this.#drain();
-      return;
-    }
-    if (job.fn !== "deliver") return;
+  /** The durability alarm `wake`: fire the timers that are due. */
+  async #wake() {
+    // This occurrence is spent; a save during the turn arms the next one.
+    this.#wakeAt = undefined;
+    this.#wakeKnown = true;
+    await this.start();
+    await this.#exclusive(() => this.#transact(() => this.#fireTimers()));
+    await this.#drain();
+  }
 
-    const delivery = job.payload as Delivery;
+  /** The durability alarm `prune`, once a day with `journalRetentionDays`. */
+  #prune() {
+    const days = this.#options.journalRetentionDays;
+    if (days !== undefined) this.lifecycle.storage.sql.exec("DELETE FROM xstate_journal WHERE at < ?", Date.now() - days * DAY);
+  }
+
+  /** One attempt of the durability operation that sends outbox row `id`. */
+  async #deliver({ payload: id, attempt }: DurableCall<string>): Promise<void> {
+    await this.start();
+    const row = this.#outboxRow(id);
+    // Reset, or settled by an attempt whose outcome durability didn't record.
+    if (!row) return;
+    const delivery = JSON.parse(row.delivery) as Delivery;
+    const wait = row.time - Date.now();
+    if (wait > 0) await scheduler.wait(wait);
+
     const { binding, name, event, envelope } = delivery;
     const target = `${binding}/${name}`;
     const namespace = this.#env[binding];
-    if (!isReceivers(namespace)) return this.#deadLetter(delivery, `Unknown binding ${binding}`, job.id);
+    if (!isReceivers(namespace)) return this.#deadLetter(delivery, `Unknown binding ${binding}`, id);
 
     const exit = await Effect.runPromiseExit(
       callDurableObject(
@@ -506,49 +571,56 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
 
     const actor = this.#logic.id;
     if (Exit.isSuccess(exit)) {
-      this.#overloads.delete(job.id);
+      this.#overloads.delete(id);
       const result = exit.value;
-      if (!result.ok) return this.#deadLetter(delivery, `Rejected by ${target}: ${result.error}`, job.id);
+      if (!result.ok) return this.#deadLetter(delivery, `Rejected by ${target}: ${result.error}`, id);
       // Journaled as `sent` with the transition that queued it; the receiver journals its arrival.
-      await this.#exclusive(async () => this.#commit(job.id));
+      await this.#exclusive(async () => {
+        this.lifecycle.storage.sql.exec("DELETE FROM xstate_outbox WHERE id = ?", id);
+        this.#commit(id);
+      });
       return;
     }
 
     const error = exit.cause.reasons.find((r) => r._tag === "Fail")?.error;
+    const overloads = this.#overloads.get(id) ?? 0;
     if (error?.kind === "overloaded") {
       // Retrying an overloaded object makes it worse: back off, off the retry budget.
-      const count = (this.#overloads.get(job.id) ?? 0) + 1;
-      this.#overloads.set(job.id, count);
-      if (count > OVERLOAD_LIMIT) return this.#deadLetter(delivery, `${target} stayed overloaded`, job.id);
+      const count = overloads + 1;
+      this.#overloads.set(id, count);
+      if (count > OVERLOAD_LIMIT) return this.#deadLetter(delivery, `${target} stayed overloaded`, id);
       const delay = Math.min(60_000, 1_000 * 2 ** count) * (0.5 + Math.random() / 2);
       await this.#exclusive(async () => {
         this.#record({ kind: "retrying", actor, event, from: null, to: null, source: this.#self, target, detail: `Overloaded; retry in ${Math.round(delay)} ms` });
         this.#save();
         this.#commit();
       });
-      return { rescheduleAt: Date.now() + delay };
+      throw new RetryAfterError(`${target} is overloaded`, delay);
     }
+    const message = error?.message ?? "Delivery failed";
     await this.#exclusive(async () => {
-      this.#record({ kind: "retrying", actor, event, from: null, to: null, source: this.#self, target, detail: error?.message ?? "Delivery failed" });
+      this.#record({ kind: "retrying", actor, event, from: null, to: null, source: this.#self, target, detail: message });
       this.#save();
       this.#commit();
     });
-    // Lifecycle retries with backoff, then calls onJobError.
-    throw new Error(error?.message ?? "Delivery failed");
+    if (attempt - overloads >= DELIVER_ATTEMPTS || attempt >= DELIVER_ATTEMPTS + OVERLOAD_LIMIT) return this.#deadLetter(delivery, `Gave up: ${message}`, id);
+    // durability retries with backoff.
+    throw new Error(message);
   }
 
-  async onJobError({ job }: LifecycleJobContext, error: unknown): Promise<LifecycleJobOutcome> {
-    if (job.fn !== "deliver") return;
-    return this.#deadLetter(job.payload as Delivery, `Gave up: ${error instanceof Error ? error.message : String(error)}`, job.id);
+  #outboxRow(id: string) {
+    const [row] = this.lifecycle.storage.sql.exec<OutboxRow>("SELECT id, delivery, time, parked FROM xstate_outbox WHERE id = ?", id).toArray();
+    return row;
   }
 
   /** Journal the failure, then hand it to the machine so the domain can compensate. */
-  async #deadLetter({ binding, name, event }: Delivery, reason: string, jobId?: string): Promise<undefined> {
+  async #deadLetter({ binding, name, event }: Delivery, reason: string, id: string): Promise<undefined> {
     const target = `${binding}/${name}`;
     await this.#exclusive(async () => {
       this.#deadLetters++;
+      this.#settled.push(id);
       this.#record({ kind: "dead-letter", actor: this.#logic.id, event, from: null, to: null, source: this.#self, target, detail: reason });
-      await this.#transact(() => this.#step({ type: "outbox.failed", target, eventType: event.type, event, reason }, "outbox"), jobId);
+      await this.#transact(() => this.#step({ type: "outbox.failed", target, eventType: event.type, event, reason }, "outbox"), id);
     });
     await this.#drain();
     return undefined;
@@ -654,18 +726,24 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     const { kv, sql } = this.lifecycle.storage;
     sql.exec("CREATE TABLE IF NOT EXISTS xstate_journal (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, entry TEXT NOT NULL)");
     sql.exec("CREATE INDEX IF NOT EXISTS xstate_journal_at ON xstate_journal (at)");
+    sql.exec("CREATE TABLE IF NOT EXISTS xstate_outbox (id TEXT PRIMARY KEY, delivery TEXT NOT NULL, time INTEGER NOT NULL, parked INTEGER NOT NULL)");
     const saved = kv.get<Saved | Legacy>(STORAGE_KEY);
     // Objects saved before the table carried the journal inline: move it over once.
     for (const e of saved?.journal ?? []) sql.exec("INSERT OR IGNORE INTO xstate_journal (seq, at, entry) VALUES (?, ?, ?)", e.seq, e.at, JSON.stringify(e));
-    if (this.#options.journalRetentionDays !== undefined && !this.lifecycle.jobs.get(PRUNE_JOB)) {
-      this.#pending.push(this.lifecycle.jobs.push({ id: PRUNE_JOB, fn: "prune-journal", time: Date.now() + DAY }));
+    // `every` schedules each next prune itself once the first is scheduled.
+    if (this.#alarms.prune && !kv.get(PRUNE_KEY)) {
+      kv.put(PRUNE_KEY, true);
+      this.#pending.push(this.#alarms.prune(Date.now() + DAY));
     }
+    // A send registered after a commit can be lost with the isolate; registering again is a no-op.
+    for (const { id } of sql.exec<{ id: string }>("SELECT id FROM xstate_outbox WHERE parked = 0").toArray()) this.#pending.push(this.#sendLater(id));
     this.#names.clear();
     this.#lastSnapshot.clear();
     this.#mailbox = [];
     this.#outgoing = [];
+    this.#settled = [];
     this.#timers = new Map(Object.entries(saved && "timers" in saved ? saved.timers : {}));
-    this.#wakeAt = this.lifecycle.jobs.get(WAKE_JOB)?.time;
+    this.#wakeKnown = false;
     this.#journal = sql
       .exec<{ entry: string }>("SELECT entry FROM xstate_journal ORDER BY seq DESC LIMIT ?", this.#options.journalSize ?? 120)
       .toArray()
@@ -753,7 +831,22 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       deadLetter: (source, target, event, reason, detail) => {
         if (live()) this.#onRejected(source, target, event as AnyEvent, reason, detail);
       },
+      // An async actor whose `src` names a `durable` handler runs as that operation.
+      runLogic: (actor, exec) => {
+        const op = operationOf(this.#options.durable, actor.src);
+        return op ? this.#invokeDurable(op, actor, live) : exec();
+      },
     };
+  }
+
+  async #invokeDurable(op: Operation, actor: AnyActor, live: () => boolean) {
+    // A turn that rolls back never registered anything.
+    await this.afterCommit();
+    const { input } = actor.getSnapshot() as { input?: unknown };
+    const id = operationKey(actor.src as string, input);
+    // The same id again, after a restart, does nothing: the invoke waits for the call already there.
+    await op({ id, payload: input ?? null });
+    return awaitResult(this.#options.durable!, op, id, () => live() && actor.getSnapshot().status === "active");
   }
 
   #nameOf(ref: RefLike) {
@@ -840,11 +933,12 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     for (const e of this.#fresh.slice(at + 1)) e.seq = ++seq;
   }
 
-  /** Checkpoint, journal entries, inbox, outbox jobs and the wake job, in one SQLite transaction. */
+  /** Checkpoint, journal entries, inbox and outbox rows in one SQLite transaction; then the sends and the wake alarm. */
   #save() {
     if (!this.#durable || !this.#state) return;
     const checkpoint = this.#durable.checkpoint(this.#state as SnapshotFrom<TLogic>);
     const { kv, sql } = this.lifecycle.storage;
+    const outgoing = this.#outgoing.splice(0);
     this.lifecycle.storage.transactionSync(() => {
       kv.put(STORAGE_KEY, {
         checkpoint,
@@ -855,22 +949,17 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       } satisfies Saved);
       if (this.#creating) kv.put(INPUT_KEY, this.#creating);
       for (const e of this.#fresh) sql.exec("INSERT OR REPLACE INTO xstate_journal (seq, at, entry) VALUES (?, ?, ?)", e.seq, e.at, JSON.stringify(e));
-      for (const { id, delivery, time, parked } of this.#outgoing.splice(0)) {
-        const push = this.lifecycle.jobs.push({
-          id,
-          fn: "deliver",
-          time,
-          payload: delivery,
-          retry: { maxAttempts: 5, baseDelayMs: 250, maxDelayMs: 10_000 },
-        });
-        // The row is inserted synchronously; a rejection here means it was not.
-        this.#pending.push(push.catch((error: unknown) => this.#deadLetter(delivery, `Outbox write failed: ${String(error)}`)));
-        if (parked) {
-          this.#pending.push(this.#park({ token: id, to: `${delivery.binding}/${delivery.name}`, eventType: delivery.event.type }));
-        }
+      for (const { id, delivery, time, parked } of outgoing) {
+        sql.exec("INSERT INTO xstate_outbox (id, delivery, time, parked) VALUES (?, ?, ?, ?)", id, JSON.stringify(delivery), time, parked ? 1 : 0);
       }
-      this.#armWake(checkpoint);
+      for (const id of this.#settled.splice(0)) sql.exec("DELETE FROM xstate_outbox WHERE id = ?", id);
     });
+    // durability writes in its own transactions, so these follow the commit. Boot registers any lost here again.
+    for (const { id, delivery, parked } of outgoing) {
+      if (parked) this.#pending.push(this.#park({ token: id, to: `${delivery.binding}/${delivery.name}`, eventType: delivery.event.type }));
+      else this.#pending.push(this.#sendLater(id));
+    }
+    this.#armWake(checkpoint);
     this.#atCheckpoint = true;
     this.#settleCommitWaiters(true);
     this.#journal.push(...this.#fresh.splice(0));
@@ -880,8 +969,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
 
   /**
    * Push what changed since the last frame: new journal entries and changed actors.
-   * `settled`: a job that just finished; Lifecycle deletes its row only after onJob returns,
-   * so the frame goes out even with nothing else new, for clients to drop it from the outbox.
+   * `settled`: an outbox message that just finished, so the frame goes out even with
+   * nothing else new, for clients to drop it from the outbox.
    */
   #commit(settled?: string) {
     if (!this.#state) return;
@@ -921,13 +1010,10 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       const armed = this.#wakeAt !== undefined && this.#wakeAt <= resume ? this.#wakeAt : resume;
       due = due === undefined ? armed : Math.min(due, armed);
     }
-    if (due === this.#wakeAt) return;
+    if (this.#wakeKnown && due === this.#wakeAt) return;
     this.#wakeAt = due;
-    this.#pending.push(
-      due === undefined
-        ? this.lifecycle.jobs.cancel(WAKE_JOB)
-        : this.lifecycle.jobs.push({ id: WAKE_JOB, fn: "wake", time: due }),
-    );
+    this.#wakeKnown = true;
+    this.#pending.push(due === undefined ? this.#alarms.wake.cancel() : this.#alarms.wake(due));
   }
 
   async #drain() {
@@ -959,12 +1045,12 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   }
 
   #outbox(): OutboxItem[] {
-    return this.lifecycle.jobs
-      .list()
-      .filter((job) => job.fn === "deliver")
-      .map((job) => {
-        const { binding, name, event } = job.payload as Delivery;
-        return { id: job.id, to: `${binding}/${name}`, event, due: job.time, attempts: this.#overloads.get(job.id) ?? 0 };
+    return this.lifecycle.storage.sql
+      .exec<OutboxRow>("SELECT id, delivery, time, parked FROM xstate_outbox ORDER BY time")
+      .toArray()
+      .map((row) => {
+        const { binding, name, event } = JSON.parse(row.delivery) as Delivery;
+        return { id: row.id, to: `${binding}/${name}`, event, due: row.time, attempts: this.#overloads.get(row.id) ?? 0 };
       });
   }
 

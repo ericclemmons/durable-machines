@@ -18,17 +18,17 @@ type PaymentContext = typeof PaymentContext.Type;
 
 type ChargeInput = { orderId: string; amount: number; card: Card; attempt: number; tries: number };
 
-/** Charges a card at the payment provider. The Payment Durable Object provides the real call. */
+/** Charges a card at the payment provider. The Payment Durable Object runs it as a durable operation of the same name. */
 export const chargeCard = createAsyncLogic<{ chargeId: string }, ChargeInput>({
   run: async () => {
-    throw new Error("chargeCard is provided by the Payment Durable Object");
+    throw new Error("chargeCard is run by the Payment Durable Object");
   },
 });
 
-/** Refunds a charge at the payment provider. Provided by the Payment Durable Object. */
+/** Refunds a charge at the payment provider. The Payment Durable Object runs it as a durable operation of the same name. */
 export const refundCharge = createAsyncLogic<{ refundId: string }, { chargeId: string }>({
   run: async () => {
-    throw new Error("refundCharge is provided by the Payment Durable Object");
+    throw new Error("refundCharge is run by the Payment Durable Object");
   },
 });
 

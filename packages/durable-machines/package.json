@@ -24,7 +24,6 @@
     "./protocol": "./src/protocol.ts",
     "./clock": "./src/clock.ts",
     "./graph": "./src/graph-coverage.ts",
-    "./durability": "./src/durability.ts",
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -47,10 +46,6 @@
         "types": "./dist/graph-coverage.d.ts",
         "default": "./dist/graph-coverage.js"
       },
-      "./durability": {
-        "types": "./dist/durability.d.ts",
-        "default": "./dist/durability.js"
-      },
       "./package.json": "./package.json"
     }
   },
@@ -68,11 +63,6 @@
     "durability": "5.6.1",
     "effect": "^4.1.4",
     "xstate": "^6.0.0-beta.8"
-  },
-  "peerDependenciesMeta": {
-    "durability": {
-      "optional": true
-    }
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261118.1",

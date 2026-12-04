@@ -1,8 +1,10 @@
-// Runs checkouts in Miniflare against main's Payment ("before") and this branch's ("after"):
+// Runs checkouts in Miniflare against main ("before": its DurableMachine on Lifecycle jobs, its
+// Payment) and this branch ("after": the machine on durability, durable Payment invokes):
 // counts provider calls when the Payment restarts mid-charge, and rows written and alarm
 // writes per checkout. Run: pnpm --filter @durable-machines/example-checkout probe:durability
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,23 +20,38 @@ const PROVIDER_MS = 1_200;
 const TIMEOUT = "provider_timeout";
 const ADDRESS = { street: "1 Main St", postcode: "94107" };
 
+/** The commit whose DurableMachine "before" runs. */
+const BASELINE = process.env.PROBE_BASELINE ?? "origin/main";
+
 const here = fileURLToPath(new URL(".", import.meta.url));
+const root = join(here, "../../..");
 const work = await mkdtemp(join(tmpdir(), "durability-probe-"));
-const script = join(work, "worker.js");
-await build({
-  entryPoints: [join(here, "durability-probe/worker.ts")],
-  outfile: script,
-  bundle: true,
-  format: "esm",
-  platform: "neutral",
-  target: "es2023",
-  conditions: ["workerd", "worker", "browser"],
-  mainFields: ["module", "main"],
-  external: ["cloudflare:*", "node:*"],
-  logLevel: "warning",
-});
-// Inline: this Miniflare fails to start from `scriptPath`.
-const code = await readFile(script, "utf8");
+const baseline = join(work, "baseline");
+await mkdir(baseline);
+execFileSync("sh", ["-c", `git archive ${BASELINE} packages/durable-machines/src | tar -x -C ${baseline}`], { cwd: root });
+
+async function bundle(mode: Mode) {
+  const outfile = join(work, `${mode}.js`);
+  await build({
+    entryPoints: [join(here, "durability-probe/worker.ts")],
+    outfile,
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2023",
+    conditions: ["workerd", "worker", "browser"],
+    mainFields: ["module", "main"],
+    external: ["cloudflare:*", "node:*"],
+    logLevel: "warning",
+    ...(mode === "before" && {
+      alias: { "durable-machines": join(baseline, "packages/durable-machines/src/index.ts") },
+      nodePaths: [join(root, "packages/durable-machines/node_modules")],
+    }),
+  });
+  // Inline: this Miniflare fails to start from `scriptPath`.
+  return readFile(outfile, "utf8");
+}
+const code = { before: await bundle("before"), after: await bundle("after") };
 
 /** The pretend provider, outside the objects so its count survives their restarts. Dedupes by idempotency key, as Stripe does. */
 class Provider {
@@ -72,7 +89,7 @@ function start(mode: Mode, persist: string, provider: Provider) {
   return new Miniflare({
     ...convertV4MiniflareOptions({
     modules: true,
-    script: code,
+    script: code[mode],
     compatibilityDate: "2026-11-01",
     compatibilityFlags: ["nodejs_compat"],
     durableObjects: {
@@ -218,8 +235,11 @@ try {
   assert.equal(after.restarted.idempotencyKeys.length, 1, "after: one idempotency key");
   assert.ok(after.restarted.idempotencyKeys[0], "after: the call carries a key");
   assert.equal(after.restarted.paymentChargeId, after.restarted.orderChargeId, "after: Order and Payment agree");
-  // No Lifecycle job or durability call is left behind.
-  for (const run of [after.charged, after.flaky, after.declined]) assert.deepEqual(run.payment.jobs, [], "after: no jobs left");
+  // durability owns the alarm: no Lifecycle job, on either object.
+  for (const run of [after.charged, after.flaky, after.declined]) {
+    assert.deepEqual(run.payment.jobs, [], "after: no Payment jobs");
+    assert.deepEqual(run.order.jobs, [], "after: no Order jobs");
+  }
 
   const row = (label: string, pick: (r: Run) => number) => `| ${label} | ${pick(before)} | ${pick(after)} |`;
   console.log(
