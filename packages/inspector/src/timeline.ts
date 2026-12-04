@@ -1,4 +1,4 @@
-import type { JournalEntry, MachineView } from "durable-machines/protocol";
+import type { ActorView, JournalEntry, MachineView } from "durable-machines/protocol";
 import { arrivalOf, snapshotAfter, type Point, type Snapshot } from "./store";
 
 /**
@@ -18,8 +18,27 @@ export const isAtOrBefore = (owner: string, entry: JournalEntry, point: Point) =
   owner === point.owner ? entry.seq <= point.seq : compareEntries(owner, entry, point.owner, point) <= 0;
 
 /**
- * An object as it was at `point`. Exact when the page saw that commit arrive;
- * otherwise each actor's value comes from the journal's from/to and the context is the live one.
+ * `actor`'s context at `point`: the live context with every later transition's `changes` undone.
+ * Undefined when a transition in the way has no `changes` (journals written before they existed).
+ */
+function contextAt(owner: string, view: MachineView, point: Point, actor: string, live: Record<string, unknown>) {
+  const context = { ...live };
+  for (const entry of view.journal.toReversed()) {
+    if (isAtOrBefore(owner, entry, point)) break;
+    if (entry.actor !== actor || entry.kind !== "transition") continue;
+    if (!entry.changes) return undefined;
+    for (const [key, change] of Object.entries(entry.changes)) {
+      if ("before" in change) context[key] = change.before;
+      else delete context[key];
+    }
+  }
+  return context;
+}
+
+/**
+ * An object as it was at `point`. From the snapshot when the page saw that commit arrive;
+ * otherwise each actor's value comes from the journal's from/to and its context from the
+ * journal's `changes`. Not exact when a context couldn't be rebuilt: that one is the live one.
  */
 export function stateAt(owner: string, view: MachineView, point: Point | undefined): Snapshot & { exact: boolean } {
   if (!point) return { root: view.root, children: view.children, exact: true };
@@ -34,11 +53,13 @@ export function stateAt(owner: string, view: MachineView, point: Point | undefin
     const after = own.find((e) => !isAtOrBefore(owner, e, point));
     return after ? after.from : live;
   };
-  return {
-    root: { ...view.root, value: valueOf(view.machineId, view.root.value) },
-    children: view.children.map((c) => ({ ...c, value: valueOf(c.id, c.value) })),
-    exact: false,
+  let exact = true;
+  const at = (actor: ActorView): ActorView => {
+    const context = contextAt(owner, view, point, actor.id, actor.context);
+    if (!context) exact = false;
+    return { ...actor, value: valueOf(actor.id, actor.value), context: context ?? actor.context };
   };
+  return { root: at(view.root), children: view.children.map(at), exact };
 }
 
 /** The journal entry a point refers to. */
