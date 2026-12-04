@@ -21,7 +21,27 @@ pnpm test      # model-based tests against the real Durable Objects
 - **Retries:** a declined Order takes `RETRY` with another card, which sends a new `payment.charge`.
 - **Refunds can fail.** `REFUND` moves the Order to `refund`, a final state, which sends `payment.refund` once. If the provider's refund fails, the Payment goes from `refunding` back to `charged` and keeps the error in `reason`. The Order isn't told and stays in `refund`. Another `payment.refund` tries again as a new try with the same idempotency key (`refundCharge:<chargeId>`), so the money is given back at most once. The page has no button for that.
 - **Only the Payment says it's paid.** The page sends commands through the Worker (`POST /checkout/api/orders/<id>`), which looks up prices in the catalog and never sends `PAID` or `FAIL`. Everyone can watch every object over WebSocket.
-- **Every hop waits 700 ms** (`pace` in [`objects.ts`](src/worker/objects.ts)) so you can see messages travel.
+- **Every hop waits 700 ms** (`pace` in [`objects.ts`](src/worker/objects.ts)) so you can see messages travel. `POST /checkout/api/orders/<id>/clock` with `{ "pace": 0 }` sets an order's Order and Payment to Instant.
+
+## Scenarios
+
+[`Scenarios.tsx`](src/app/Scenarios.tsx) plays a scripted run in one click. It opens a new order (a fresh Order and Payment, so nothing is left from an earlier run), sets its clock to Instant, sends the commands through the Worker as the buttons do, and waits for each state it expects. When it's done, the newest event has focus: press ↑/↓ to step through the run.
+
+| Scenario | What happens |
+| --- | --- |
+| Happy path | Two items, an address and `4242`: `charging → charged`, then `PAID`. |
+| Decline, then retry | `0002` is declined (`FAIL`), then `RETRY` with `4242` is a new attempt with its own idempotency key. |
+| Lost answer | `0119` is charged but the answer is lost: `charging → retrying → charging`, with the same key, gets the same charge. |
+| Payment unreachable | The Payment fails with a retryable error for 6 s. The Order's outbox retries, then gives up: `dead letter`, `outbox.failed`, `payment → declined`. After the fault, `RETRY` goes through. |
+
+## Fault injection
+
+**Fail Payment** makes the order's Payment throw for 5 to 60 s ([`fault.ts`](src/worker/fault.ts)). `Payment.send` throws a `FaultError`, an `Error` with `.retryable` or `.overloaded` set, as the runtime's own Durable Object errors are. Both flags survive the RPC call, so the Order's outbox handles them as it would a real one:
+
+- **Retryable** (a lost connection): retried a few times with jittered backoff (250 ms, doubling), then given up with `outbox.failed`. A fault longer than about 4 s ends in `declined`; a shorter one recovers.
+- **Overloaded**: backed off for longer (1 to 2 s, doubling up to a minute), off the retry budget, since retrying makes an overload worse. A short overload recovers and the order is confirmed. After 8 overloaded answers the outbox gives up with `outbox.failed`.
+
+The fault lives in the Payment's memory: it ends when its time is up, with **Stop**, or when the object restarts. The page sets it with `POST /checkout/api/orders/<id>/fault` and `{ "mode": "retryable" | "overloaded" | null, "seconds": n }`, decoded with a Schema like the commands.
 
 ## Tests
 
