@@ -53,7 +53,7 @@ await env.Transfer.getByName("t-42").send({ type: "transfer.cleared" });
 ## Upgrading to 0.4
 
 - **`deleteWhenDone` is opt-in.** Objects that are already finished when you turn it on start their 30 days on their next start (that's when they record `xstate:done-at`), not from when they finished.
-- **A deleted object stays deleted.** It keeps one tombstone key and rejects messages, so whoever sends to it gets `outbox.failed`. Call `reset()` to use the name again.
+- **A deleted object stays deleted.** It keeps one tombstone key (plus `durability`'s empty tables, recreated when it starts) and rejects messages, so whoever sends to it gets `outbox.failed`. Call `reset()` to use the name again.
 - **Commit `machines.lock.json`.** Run `runVersionsCheck` from `durable-machines/versions/cli` in CI; `--write` appends the current versions.
 
 ## Upgrading to 0.3

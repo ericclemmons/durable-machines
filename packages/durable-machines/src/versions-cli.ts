@@ -14,15 +14,27 @@ export type VersionsCheckOptions = {
   base?: string;
 };
 
-/** The lock on `base`, or undefined when there is none (no remote yet, or the file is new). */
+const git = (dir: string, ...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+
+/**
+ * The lock on `base`, or undefined when `base` doesn't have the file yet (it is new in this
+ * change). A missing `base` is an error, not a pass: in CI that means a shallow checkout, and
+ * checking against the change's own lock would let it hide a removed state.
+ */
 function baseLock(file: string, base: string): StateLock | undefined {
+  const dir = dirname(file);
   try {
-    const dir = dirname(file);
-    const prefix = execFileSync("git", ["rev-parse", "--show-prefix"], { cwd: dir, encoding: "utf8" }).trim();
-    return JSON.parse(execFileSync("git", ["show", `${base}:${prefix}${basename(file)}`], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })) as StateLock;
+    git(dir, "rev-parse", "--verify", "--quiet", `${base}^{commit}`);
+  } catch {
+    throw new Error(`${base} isn't available, so the lock can't be checked against what's deployed. Fetch it first (git fetch origin main).`);
+  }
+  const path = `${git(dir, "rev-parse", "--show-prefix").trim()}${basename(file)}`;
+  try {
+    git(dir, "cat-file", "-e", `${base}:${path}`);
   } catch {
     return undefined;
   }
+  return JSON.parse(git(dir, "show", `${base}:${path}`)) as StateLock;
 }
 
 /**
@@ -36,6 +48,7 @@ export function runVersionsCheck({ machines, lockFile, write = false, base = "or
   const file = typeof lockFile === "string" ? lockFile : fileURLToPath(lockFile);
   const working: StateLock = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as StateLock) : {};
   const deployed = baseLock(file, base);
+  console.log(deployed ? `Checking against ${basename(file)} on ${base} too.` : `${basename(file)} is new: ${base} doesn't have it yet.`);
   if (write) {
     // Everything `base` and the working lock have, then the machines as they are now.
     const merged: StateLock = structuredClone(working);
