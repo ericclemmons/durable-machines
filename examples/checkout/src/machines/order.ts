@@ -31,7 +31,8 @@ const isValidAddress = (address: Address) => address.street.trim().length > 0 &&
  * One checkout, the machine from the stately.ai home page. Add items, check out,
  * give an address, and pay. The Payment answers `PAID` or `FAIL`; a declined
  * payment can be retried with another card or cancelled back to the cart, and
- * a confirmed order can still be refunded.
+ * a confirmed order can still be refunded. A charge whose delivery failed is
+ * declined, but if the Payment took it after all, its `PAID` still confirms the order.
  */
 export const orderMachine = setup({
   validator: standardSchemaValidator(),
@@ -101,11 +102,18 @@ export const orderMachine = setup({
       on: {
         PAID: ({ context, event }) => ({ target: "confirmed", context: { ...context, chargeId: event.chargeId, notice: null } }),
         FAIL: ({ context, event }) => ({ target: "declined", context: { ...context, notice: event.reason } }),
+        // The charge couldn't be delivered: treat it as declined, so the shopper can retry.
+        "outbox.failed": ({ context, event }) =>
+          event.eventType === "payment.charge"
+            ? { target: "declined", context: { ...context, notice: `Couldn't reach the payment service: ${event.reason}` } }
+            : { context: { ...context, notice: `Couldn't reach ${event.target}: ${event.reason}` } },
       },
     },
     declined: {
       description: "The card was declined: try another, or go back to the cart",
       on: {
+        // A failed delivery isn't proof the Payment didn't get the charge. If it did, its answer still wins.
+        PAID: ({ context, event }) => ({ target: "confirmed", context: { ...context, chargeId: event.chargeId, notice: null } }),
         RETRY: ({ context, event }) => ({ target: "payment", context: { ...context, card: event.card, attempts: context.attempts + 1, notice: null } }),
         CANCEL: ({ context }) => ({ target: "cart", context: { ...context, notice: null } }),
       },
@@ -121,10 +129,7 @@ export const orderMachine = setup({
     },
   },
   on: {
-    // The Payment couldn't be reached at all: treat it as declined, so the shopper can retry.
-    "outbox.failed": ({ context, event }) =>
-      event.eventType === "payment.charge"
-        ? { target: ".declined", context: { ...context, notice: `Couldn't reach the payment service: ${event.reason}` } }
-        : { context: { ...context, notice: `Couldn't reach ${event.target}: ${event.reason}` } },
+    // Anywhere else, a failed delivery is late news: the Order has moved on, so only say so.
+    "outbox.failed": ({ context, event }) => ({ context: { ...context, notice: `Couldn't reach ${event.target}: ${event.reason}` } }),
   },
 });

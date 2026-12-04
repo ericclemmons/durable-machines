@@ -36,6 +36,7 @@ await env.Transfer.getByName("t-42").send({ type: "transfer.cleared" });
 
 - **State survives.** The machine is saved after every event and restored when the object wakes. It runs on XState's `createDurable`.
 - **Timers survive.** `after` and `timeout` wake the object with an alarm, even after eviction.
+- **Running children restart.** While an invoked promise or callback runs, an alarm wakes the object every 10 s. If the object was evicted, restoring it starts the child again, so make its work safe to repeat.
 - **Messages aren't lost or repeated.** `deliver()` writes the message in the same transaction as the state that sent it, and receivers drop repeats.
 - **Failures come back.** A message that can't be delivered returns to the sender as `outbox.failed`.
 - **You can watch it.** Every object streams its machine, state and messages over a WebSocket.
