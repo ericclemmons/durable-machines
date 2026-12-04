@@ -32,7 +32,7 @@ Each Durable Machine speaks one small protocol over a WebSocket:
 
 - **When you click an event**, it calls the object's `at(seq)` for the state right after it and right before it. The object rebuilds them from its [journal](/sdk/journal/#time-travel), so time travel works for events from before the page loaded, and after a reload.
 
-Nothing polls. The types are exported from `durable-machines/protocol`.
+Nothing polls. The types are exported from `durable-machines/protocol`, with Effect schemas of the same names, so a client can decode what arrives instead of casting it. The inspector does, and skips a frame that doesn't match, with a warning in the console.
 
 ## Finding objects
 
