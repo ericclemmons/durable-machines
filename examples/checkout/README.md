@@ -24,9 +24,9 @@ pnpm test      # model-based tests against the real Durable Objects
 
 ## Tests
 
-[`test/model.ts`](test/model.ts) walks the Order machine with `xstate/graph` and makes one path per transition: the shortest way to its source state, then its event. [`test/paths.test.ts`](test/paths.test.ts) runs every path against the real Order and Payment objects in workerd, through the Worker, and checks the Order against the model after each step. Each path runs twice: once live, and once with both objects evicted after every step, so each step starts from a restored snapshot.
+[`test/model.ts`](test/model.ts) gives [`@xstate/test`](https://www.npmjs.com/package/@xstate/test) exact cases for every Order event, and its `testPaths()` plans one path per edge: the shortest way to its source state, then its event. [`test/paths.test.ts`](test/paths.test.ts) replays every path with `testPaths()` against the real Order and Payment objects in workerd, through the Worker, and the runner compares the Order with the model after each step. Each path runs twice: once live, and once with both objects evicted after every step, so each step starts from a restored snapshot.
 
-After the paths, the test reads every object's journal and fails if a transition the running system can take was never taken, or if one was taken that the model doesn't have. It prints the coverage:
+It also prints `@xstate/test`'s coverage of the plan. After the paths, the test reads every object's journal and fails if a transition the running system can take was never taken, or if one was taken that the model doesn't have (the list of transitions comes from `xstate/graph`). It prints the coverage:
 
 ```text
 Order: states 7/7, transitions 9/11

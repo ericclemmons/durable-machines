@@ -1,9 +1,16 @@
 // Model-based tests: every path the model finds, run against the real Durable Objects.
+import { assertTestCoverage, formatTestCoverage } from "@xstate/test/paths";
 import { afterAll, describe, expect, it } from "vitest";
 import { observed, runPath } from "./driver";
-import { orderPaths, orderUniverse, paymentUniverse } from "./model";
+import { orderUniverse, paymentUniverse, planOrderPaths } from "./model";
 
-const paths = orderPaths();
+const { paths, coverage } = await planOrderPaths();
+
+it("plans paths that reach every state and every transition branch of the Order", () => {
+  // `transitions` stays below 1: the root and `payment` `outbox.failed` and `declined` `PAID` need a fault.
+  assertTestCoverage(coverage, { states: 1, stateNodes: 1, transitionTargets: 1, transitionPairs: 1 });
+  console.log(formatTestCoverage(coverage).split("\nevent cases:")[0]);
+});
 
 describe.concurrent.each([
   { mode: "live", evict: false },

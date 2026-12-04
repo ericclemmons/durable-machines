@@ -1,10 +1,12 @@
 // The checkout machines as test models: the paths to run and the transitions they should cover.
 //
-// `xstate/graph` walks each machine with sample events. Every transition it finds
-// becomes one path: the shortest way to its source state, then its event. The
+// `@xstate/test` plans the paths: with exact event cases it walks every edge of the
+// Order machine, and each path is the shortest way to an edge, then its event. The
 // tests run each path against the real Order and Payment Durable Objects.
-import { initialTransition, transition, type EventFromLogic, type SnapshotFrom } from "xstate";
-import { getAdjacencyMap, getAllOwnEvents, getShortestPaths } from "xstate/graph";
+// `xstate/graph` lists every transition, so the journals can be checked against it.
+import { testPaths, type TestCoverage } from "@xstate/test/paths";
+import type { EventFromLogic, SnapshotFrom } from "xstate";
+import { getAdjacencyMap, getAllOwnEvents, type StatePath } from "xstate/graph";
 import { orderMachine } from "../src/machines/order";
 import { paymentMachine } from "../src/machines/payment";
 import { CATALOG, TIMEOUT, type Address, type Card } from "../src/machines/schema";
@@ -61,12 +63,24 @@ const orderKey = (snapshot: OrderSnapshot) => {
   return JSON.stringify([snapshot.value, items.length > 0, card, notice !== null]);
 };
 
-const input = { orderId: "test" };
+export const input = { orderId: "test" };
 
-const sameSnapshot = (a: OrderSnapshot, b: OrderSnapshot) => JSON.stringify([a.value, a.context]) === JSON.stringify([b.value, b.context]);
+/** Payloads for each Order event. `PAID` and `FAIL` follow `shopperEvents`: only in `payment`, and only the card's answer. */
+const shopperCases = {
+  ADD_ITEM: [{ item: MUG }],
+  EMPTY: [{}],
+  CHECKOUT: [{}],
+  SUBMIT: [...CARDS.map((card) => ({ address: ADDRESS, card })), { address: BAD_ADDRESS, card: "4242" as Card }],
+  RETRY: CARDS.map((card) => ({ card })),
+  CANCEL: [{}],
+  REFUND: [{}],
+  PAID: (snapshot: OrderSnapshot) => (snapshot.value === "payment" && snapshot.context.card !== "0002" ? [{ chargeId: "ch_test" }] : []),
+  FAIL: (snapshot: OrderSnapshot) => (snapshot.value === "payment" && snapshot.context.card === "0002" ? [{ reason: DECLINED }] : []),
+  // Needs a fault: durable.test.ts causes it.
+  "outbox.failed": [],
+};
 
-export type Step = { event: OrderEvent; state: OrderSnapshot };
-export type Path = { name: string; steps: Step[] };
+export type Path = StatePath<OrderSnapshot, OrderEvent> & { name: string };
 
 /** The name of an event in a path, with the card it uses. */
 export const labelOf = (event: OrderEvent) => {
@@ -81,43 +95,18 @@ export const edgeOf = (from: unknown, type: string, to: unknown) => `${JSON.stri
 /** Invoke results and timers, without the generated ids in their type. */
 const eventName = (type: string) => type.replace(/^(xstate\.(?:done|error)\.actor|xstate\.after)\..*$/, "$1");
 
-/**
- * One path per transition the shopper can cause: the shortest way to its source
- * state, then the event. Paths that are the start of a longer path are dropped:
- * the longer one checks every step of them too.
- */
-export function orderPaths(): Path[] {
-  const options = { input, events: shopperEvents, serializeState: orderKey };
-  const shortest = new Map(getShortestPaths(orderMachine, options as never).map((p) => [orderKey(p.state), p.steps.slice(1)]));
-  const adjacency = getAdjacencyMap(orderMachine, options as never);
-  const candidates: Step[][] = [];
-  for (const [key, { transitions }] of Object.entries(adjacency)) {
-    const prefix = shortest.get(key) ?? [];
-    for (const { event, state } of Object.values(transitions) as Step[]) {
-      // An event the state ignores changes nothing, so there's nothing to check.
-      if (sameSnapshot(adjacency[key as keyof typeof adjacency]!.state, state)) continue;
-      candidates.push([...prefix, { event, state }] as Step[]);
-    }
-  }
-  const names = candidates.map((steps) => steps.map((s) => labelOf(s.event)).join(" > "));
-  const unique = [...new Set(names)];
-  return unique
-    .filter((name) => !unique.some((other) => other !== name && other.startsWith(`${name} > `)))
-    .toSorted()
-    .map((name) => ({ name, steps: replay(candidates[names.indexOf(name)]!.map((s) => s.event)) }));
-}
+/** The options every `testPaths()` run of the Order shares. */
+export const orderOptions = { input, cases: shopperCases, serializeState: orderKey } as const;
 
 /**
- * The model's own states for a path's events. The graph keeps one snapshot per
- * `orderKey`, which can come from a different path with the same key (one with
- * more attempts, say), so the expected states are computed again here.
+ * Plan the Order's paths with the model alone. Paths that are the start of a
+ * longer path are dropped: the longer one checks every step of them too.
  */
-function replay(events: OrderEvent[]): Step[] {
-  let [state] = initialTransition(orderMachine, input);
-  return events.map((event) => {
-    [state] = transition(orderMachine, state, event);
-    return { event, state };
-  });
+export async function planOrderPaths(): Promise<{ paths: Path[]; coverage: TestCoverage }> {
+  const { results, coverage } = await testPaths(orderMachine, orderOptions as never);
+  const named = results.map(({ path }) => ({ ...path, name: path.steps.map((s) => labelOf(s.event)).join(" > ") }));
+  const paths = named.filter(({ name }) => name && !named.some((other) => other.name.startsWith(`${name} > `)));
+  return { paths: paths.toSorted((a, b) => a.name.localeCompare(b.name)), coverage };
 }
 
 type Universe = { states: Set<string>; edges: Set<string> };

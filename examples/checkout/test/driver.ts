@@ -3,11 +3,14 @@ import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { expect } from "vitest";
 import type { JournalEntry, MachineView } from "durable-machines/protocol";
-import { totalOf } from "../src/machines/order";
 import type { Order, Payment } from "../src/worker/objects";
-import { edgeOf, labelOf, shopperEvents, type Path, type Step } from "./model";
+import { assertTestCoverage, testPaths, type TestSut } from "@xstate/test/paths";
+import type { EventFromLogic, SnapshotFrom } from "xstate";
+import { orderMachine, totalOf } from "../src/machines/order";
+import { edgeOf, input, labelOf, shopperEvents, type Path } from "./model";
 
-type OrderStep = Step["state"];
+type OrderStep = SnapshotFrom<typeof orderMachine>;
+type OrderEvent = EventFromLogic<typeof orderMachine>;
 
 /** Every transition and state the running objects journaled, across all paths. */
 export const observed = { order: { states: new Set<string>(), edges: new Set<string>() }, payment: { states: new Set<string>(), edges: new Set<string>() } };
@@ -42,8 +45,7 @@ async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, ms 
 }
 
 /** Send a shopper's command through the Worker, as the page does. */
-async function command(orderId: string, step: Step) {
-  const { event } = step;
+async function command(orderId: string, event: OrderEvent) {
   const body = event.type === "ADD_ITEM" ? { type: "ADD_ITEM", sku: event.item.sku } : event;
   const response = await exports.default.fetch(`http://example.com/checkout/api/orders/${orderId}`, { method: "POST", body: JSON.stringify(body) });
   expect(response.status, labelOf(event)).toBe(200);
@@ -59,8 +61,9 @@ async function evict(stub: DurableObjectStub) {
 export type RunOptions = { evict: boolean };
 
 /**
- * Run one path. After each step the Order must match the model. With `evict`, both
- * objects are evicted after every step, so each step starts from a restored snapshot.
+ * Run one path with `@xstate/test`. The driver sends each event to the real objects,
+ * and the runner compares the Order with the model after every step. With `evict`,
+ * both objects are evicted after every step, so each step starts from a restored snapshot.
  */
 export async function runPath(path: Path, orderId: string, { evict: evicting }: RunOptions) {
   const { order, payment } = objects(orderId);
@@ -68,33 +71,37 @@ export async function runPath(path: Path, orderId: string, { evict: evicting }: 
   await runInDurableObject(order, (o) => o.machine.setClock({ playing: true, pace: 0 }));
   await runInDurableObject(payment, (p) => p.machine.setClock({ playing: true, pace: 0 }));
 
-  let last: OrderStep | undefined;
-  for (const step of path.steps) {
-    const label = `${path.name} · ${labelOf(step.event)}`;
-    if (step.event.type === "PAID" || step.event.type === "FAIL") {
-      // The Payment sends these. Wait for the Order to get there.
-      const view = await until(() => viewOf(order), (v) => JSON.stringify(v.root.value) === JSON.stringify(step.state.value));
-      expect(viewProjection(view), label).toEqual(modelProjection(step.state));
-    } else {
-      const result = await command(orderId, step);
-      expect(result, label).toMatchObject({ ok: true, value: step.state.value });
-      expect(viewProjection(await viewOf(order)), label).toEqual(modelProjection(step.state));
-    }
-    if (evicting) {
-      const before = await viewOf(order);
-      await evict(order);
-      await evict(payment);
-      const after = await viewOf(order);
-      const seq = before.journal.at(-1)?.seq ?? 0;
-      expect(after.journal.filter((e) => e.seq > seq).map((e) => e.kind), `${label} · restored`).toContain("restored");
-      // Only the Payment may move the Order meanwhile.
-      if (after.journal.every((e) => e.seq <= seq || e.kind === "restored")) expect(after.root, `${label} · restored`).toEqual(before.root);
-    }
-    last = step.state;
-  }
+  const sut: TestSut<OrderStep, OrderEvent> = {
+    projectModel: modelProjection,
+    create: () => ({
+      send: async (event, { snapshot }) => {
+        const label = `${path.name} · ${labelOf(event)}`;
+        if (event.type === "PAID" || event.type === "FAIL") {
+          // The Payment sends these. Wait for the Order to get there.
+          await until(() => viewOf(order), (v) => JSON.stringify(v.root.value) === JSON.stringify(snapshot.value));
+        } else {
+          expect(await command(orderId, event), label).toMatchObject({ ok: true, value: snapshot.value });
+        }
+        if (!evicting) return;
+        const before = await viewOf(order);
+        await evict(order);
+        await evict(payment);
+        const after = await viewOf(order);
+        const seq = before.journal.at(-1)?.seq ?? 0;
+        expect(after.journal.filter((e) => e.seq > seq).map((e) => e.kind), `${label} · restored`).toContain("restored");
+        // Only the Payment may move the Order meanwhile.
+        if (after.journal.every((e) => e.seq <= seq || e.kind === "restored")) expect(after.root, `${label} · restored`).toEqual(before.root);
+      },
+      read: async () => viewProjection(await viewOf(order)),
+    }),
+  };
+  const { coverage } = await testPaths(orderMachine, { input, fromEvents: path.steps.map((step) => step.event), strictReplay: true, sut });
+  // The runner compared the Order with the model after every step.
+  assertTestCoverage(coverage, { sutComparisons: path.steps.length });
 
   // The path can stop while the Payment still works on a charge: let it answer, as the model says.
-  if (last?.value === "payment") {
+  const last = path.state;
+  if (last.value === "payment") {
     const [answer] = shopperEvents(last).filter((e) => e.type === "PAID" || e.type === "FAIL");
     const target = answer?.type === "PAID" ? "confirmed" : "declined";
     const view = await until(() => viewOf(order), (v) => v.root.value === target);
