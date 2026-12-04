@@ -11,6 +11,7 @@
     "check:graph": "jiti scripts/check-graph.ts",
     "check:versions": "jiti scripts/check-versions.ts",
     "check": "tsc --noEmit && pnpm check:graph && pnpm check:versions",
+    "probe:durability": "node scripts/durability-probe.ts",
     "test": "vitest run"
   },
   "dependencies": {
@@ -30,7 +31,9 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@xstate/test": "2.0.0-beta.5",
+    "esbuild": "^0.28.2",
     "jiti": "^2.7.0",
+    "miniflare": "5.20261117.0-beta",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.3.8",

@@ -38,6 +38,8 @@ Payment: states 7/7, transitions 8/9
 
 [`test/durable.test.ts`](test/durable.test.ts) causes the faults: it crashes every object mid-charge, mid-retry and with a message in the outbox, repeats a message, and swaps the Order's `Payment` binding for one that refuses, fails, or loses the answer. The provider's refund never fails, so `refunding → charged` stays untested.
 
+`pnpm probe:durability` ([`scripts/durability-probe.ts`](scripts/durability-probe.ts)) runs checkouts in Miniflare with the payment provider in the Node process, outside the runtime. It kills the runtime while the provider holds the first charge, starts it again on the same storage, and checks there is one charge under one idempotency key and that the Order and Payment agree on it. It also prints the rows written and alarm writes per checkout, counting the alarm writes durability makes inside `storage.transaction()`. It isn't part of `pnpm test`.
+
 ## The canvas
 
 The page keeps your orders in this browser and connects to one at a time: its Order and its Payment. [`CheckoutMap.tsx`](src/app/CheckoutMap.tsx) draws both machines, the payment provider as a plain box, and the wires from each object's journal and outbox. Your other orders stack behind the Order; pick one under **Orders**.
