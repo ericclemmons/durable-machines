@@ -2,8 +2,9 @@
 
 ## 0.4.0
 
-- `deleteWhenDone` (`true` for 30 days, or `{ afterMs }`): once the root machine has been in a final state that long, an `expire` alarm deletes the object's storage with `storage.deleteAll()`, so it stops existing. Off by default.
-- `durable-machines/versions`: `lockOf(machines)` records every non-final state per machine `version`; `checkStates(machines, lock)` fails when a state saved objects may rest in is gone without a new `version` and a `migrate`. The examples run it in `pnpm check`.
+- `deleteWhenDone` (`true` for 30 days, or `{ afterMs }`): once the root machine has been in a final state that long, an `expire` alarm runs `deleteAlarm()` and `deleteAll()` (any compatibility date) and leaves a tombstone key. The object then rejects every message, so senders get `outbox.failed`, and runs no alarms; `reset()` starts it again. It waits while outbox messages are still going out. Off by default.
+- Objects that were already done when `deleteWhenDone` is turned on record when they finished on their next start, and count 30 days from then.
+- `durable-machines/versions`: `machines.lock.json` keeps, per machine, every deployed `version` and the states its objects may rest in (final ones too, except root final states with `deleteWhenDone`). `checkStates` fails when a state is gone without a new version, or an old version has no `migrate`; `droppedFrom` fails when the lock lost anything. `durable-machines/versions/cli` (`runVersionsCheck`) also checks against the lock on `origin/main`, and `--write` only appends. The examples run it in `pnpm check`.
 
 ## 0.3.0
 
@@ -11,6 +12,9 @@
 - The outbox is its own `xstate_outbox` table, written in the same transaction as the checkpoint. Delivery rules are unchanged: 5 attempts with backoff, a separate backoff for overloaded receivers, `outbox.failed` when a message is given up.
 - On first start, outbox messages an older version left as Lifecycle jobs move to `xstate_outbox` with the same id and due time, and are delivered from there. The old wake and prune jobs are dropped; they are set again from the checkpoint.
 - The host class must not define `alarm()`: the constructor throws if it does.
+- `use()` throws for a capability with `onJob`: Lifecycle jobs can't run without Lifecycle's alarm. On start, the object warns about other capabilities' rows left in `cf_agents_jobs`.
+- Overlapping `deliver` runs skip rows already in flight, and each outcome re-reads the row, so a message is never both delivered and given up. A message whose outcome the machine keeps failing to handle is dropped after 5 tries. One run takes at most 50 due rows.
+- **No downgrade to 0.2.** Once an object starts on 0.3, its waiting messages are in `xstate_outbox` and its alarm belongs to `durability`. 0.2 reads neither: those messages would never be sent, and its timers would wait for an alarm that never comes.
 
 ## 0.2.0
 

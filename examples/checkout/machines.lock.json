@@ -1,24 +1,27 @@
 {
   "order": {
-    "version": "1",
-    "states": [
-      "address",
-      "cart",
-      "confirmed",
-      "declined",
-      "idle",
-      "payment"
-    ]
+    "versions": {
+      "1": [
+        "address",
+        "cart",
+        "confirmed",
+        "declined",
+        "idle",
+        "payment"
+      ]
+    }
   },
   "payment": {
-    "version": "1",
-    "states": [
-      "charged",
-      "charging",
-      "declined",
-      "idle",
-      "refunding",
-      "retrying"
-    ]
+    "versions": {
+      "1": [
+        "charged",
+        "charging",
+        "declined",
+        "idle",
+        "refunded",
+        "refunding",
+        "retrying"
+      ]
+    }
   }
 }
