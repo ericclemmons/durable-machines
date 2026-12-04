@@ -26,7 +26,7 @@ import { createDurable, type DurableCheckpoint, type DurableExecution, type Dura
 import { callDurableObject, restartIfNameless } from "./do-call.ts";
 import { formatCoverage, graphCoverage } from "./graph-coverage.ts";
 import { diff } from "./json-patch.ts";
-import { DAY_MS, EMPTY_DOC, forClients, Journal, wideEvent, type JournalDoc, type JournalOptions } from "./journal.ts";
+import { DAY_MS, EMPTY_DOC, forClients, Journal, wideEvent, type JournalDoc, type JournalHead, type JournalOptions } from "./journal.ts";
 import type {
   ActorView,
   AnyEvent,
@@ -62,6 +62,8 @@ type Timer = { address: string; timer: TimerKey; at: number; traceId?: string };
 type Saved = {
   checkpoint: DurableCheckpoint;
   timers: Record<string, Timer>;
+  /** The trace each live child was started in, by address: what it reports up in. */
+  traces?: Record<string, string>;
   /** Only in objects saved before the journal had its own table. */
   journal?: JournalEntry[];
   seq: number;
@@ -69,7 +71,7 @@ type Saved = {
   deadLetters: number;
 };
 // Written by the createActor core: a bare persisted snapshot, timers inside it.
-type Legacy = Omit<Saved, "checkpoint" | "timers"> & { snapshot: unknown };
+type Legacy = Omit<Saved, "checkpoint" | "timers" | "traces"> & { snapshot: unknown };
 type Delivery = { binding: string; name: string; event: AnyEvent; envelope: Envelope };
 type Outgoing = { id: string; delivery: Delivery; time: number; parked: boolean };
 type Receiver = { send(event: AnyEvent, envelope?: Envelope): Promise<SendResult> };
@@ -129,7 +131,7 @@ export type DurableMachineOptions<TLogic extends AnyStateMachine> = Implementati
      * Checkout uses the order id, so one order is one trace.
      */
     traceId?: (event: EventFromLogic<TLogic>, name: string) => string | undefined;
-    /** Log one structured line per journal entry for Workers Logs. Defaults to true. */
+    /** Log one structured line per journal entry for Workers Logs. Defaults to true; `false` turns them off. */
     wideEvents?: boolean;
     /** Delay, in ms, before each outbox message is sent, so people can watch it travel. Defaults to 0. */
     pace?: number;
@@ -170,7 +172,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   #state: DurableSnapshot<TLogic> | undefined;
   #generation = 0;
   #timers = new Map<string, Timer>();
-  #mailbox: Array<{ event: AnyEvent; source: string | undefined }> = [];
+  #mailbox: Array<{ event: AnyEvent; source: string | undefined; traceId: string | undefined }> = [];
   #outgoing: Outgoing[] = [];
   #turn: Promise<unknown> = Promise.resolve();
   #inTurn = false;
@@ -210,8 +212,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   #trace: string | undefined;
   /** The message the turn running now handles: its id goes on the rows from its sender. */
   #incoming: { messageId: string; from: string } | undefined;
-  /** The last turn's trace: what a child that reports up outside a turn continues. */
-  #lastTrace: string | undefined;
+  /** The trace each child was started in, by address. A child reporting up outside a turn continues it. */
+  #childTraces = new Map<string, string>();
 
   /**
    * Journal entries before `before` (a `seq`), oldest first, up to `limit` (default 200, at most 1000).
@@ -267,7 +269,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   override async onStart(): Promise<void> {
     await this.#exclusive(async () => {
       await this.#boot();
-      this.#save();
+      await this.#save();
       this.#markSent();
     });
     await this.#drain();
@@ -329,7 +331,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
         if (!this.#state) return { ok: false, error: `${this.#self} hasn't been created yet` };
         if (envelope && this.#inbox.includes(envelope.messageId)) {
           this.#record({ kind: "duplicate", actor: this.#logic.id, event, from: null, to: null, source: envelope.from });
-          this.#save();
+          await this.#save();
           this.#commit();
           return { ok: true, value: this.#value(), duplicate: true };
         }
@@ -354,7 +356,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       try {
         await this.#boot();
         if (envelope) this.#inbox = [envelope.messageId];
-        this.#save();
+        await this.#save();
       } catch (error) {
         this.#creating = undefined;
         await this.#boot();
@@ -378,13 +380,16 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
    */
   #traced<T>(event: AnyEvent, envelope: Envelope | undefined, fn: () => Promise<T>): Promise<T> {
     const traceId =
-      envelope?.traceId ?? envelope?.messageId ?? this.#options.traceId?.(event as EventFromLogic<TLogic>, this.lifecycle.name) ?? crypto.randomUUID();
+      validTrace(envelope?.traceId) ??
+      validTrace(envelope?.messageId) ??
+      validTrace(this.#options.traceId?.(event as EventFromLogic<TLogic>, this.lifecycle.name)) ??
+      crypto.randomUUID();
     return this.#inTrace(traceId, envelope && { messageId: envelope.messageId, from: envelope.from }, fn);
   }
 
-  async #inTrace<T>(traceId: string, incoming: { messageId: string; from: string } | undefined, fn: () => Promise<T>): Promise<T> {
+  /** Run a turn in `traceId`; undefined for turns no single trace caused (timers and children set their own). */
+  async #inTrace<T>(traceId: string | undefined, incoming: { messageId: string; from: string } | undefined, fn: () => Promise<T>): Promise<T> {
     this.#trace = traceId;
-    this.#lastTrace = traceId;
     this.#incoming = incoming;
     try {
       return await fn();
@@ -411,7 +416,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     const messageId = crypto.randomUUID();
     const { playing, pace } = this.#clock;
     // A message sent outside any trace starts its own.
-    const traceId = this.#trace ?? this.#lastTrace ?? messageId;
+    const traceId = this.#trace ?? messageId;
     const delivery = { binding, name, event: toJSON(event), envelope: { messageId, from: this.#self, traceId } };
     this.#outgoing.push({ id: `msg:${messageId}`, delivery, time: Date.now() + (playing ? pace : PARKED_FOR), parked: !playing });
     this.#recordSent(delivery.event, `${binding}/${name}`, messageId, traceId);
@@ -487,7 +492,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       await this.#log.clear();
       this.#wakeAt = undefined;
       await this.#boot();
-      this.#save();
+      await this.#save();
     });
     await this.#drain();
     if (!this.#state) return;
@@ -520,7 +525,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     }
     if (job.fn === "wake") {
       this.#wakeAt = undefined;
-      await this.#exclusive(() => this.#inTrace(this.#lastTrace ?? crypto.randomUUID(), undefined, () => this.#transact(() => this.#fireTimers())));
+      // Each timer fires in the trace that set it.
+      await this.#exclusive(() => this.#inTrace(undefined, undefined, () => this.#transact(() => this.#fireTimers())));
       await this.#drain();
       return;
     }
@@ -559,14 +565,14 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       const delay = Math.min(60_000, 1_000 * 2 ** count) * (0.5 + Math.random() / 2);
       await this.#exclusive(async () => {
         this.#record({ kind: "retrying", actor, event, from: null, to: null, source: this.#self, target, ...traced, detail: `Overloaded; retry in ${Math.round(delay)} ms` });
-        this.#save();
+        await this.#save();
         this.#commit();
       });
       return { rescheduleAt: Date.now() + delay };
     }
     await this.#exclusive(async () => {
       this.#record({ kind: "retrying", actor, event, from: null, to: null, source: this.#self, target, ...traced, detail: error?.message ?? "Delivery failed" });
-      this.#save();
+      await this.#save();
       this.#commit();
     });
     // Lifecycle retries with backoff, then calls onJobError.
@@ -614,9 +620,9 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   #kick() {
     if (this.#kicked) return;
     this.#kicked = true;
-    // A child reporting up after its turn ended (an invoked promise) continues the last trace.
+    // What a child reported up after its turn ended (an invoked promise) carries the child's trace.
     this.#exclusive(() =>
-      this.#inTrace(this.#lastTrace ?? crypto.randomUUID(), undefined, async () => {
+      this.#inTrace(undefined, undefined, async () => {
         this.#kicked = false;
         if (this.#state) await this.#transact(async () => {});
       }),
@@ -634,11 +640,12 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     try {
       await body();
       await this.#settle();
-      this.#save();
     } catch (error) {
       await this.#boot();
       throw error;
     }
+    // A failed save reboots by itself.
+    await this.#save();
     this.#commit(settled);
   }
 
@@ -657,7 +664,15 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   }
 
   async #settle() {
-    for (let next = this.#mailbox.shift(); next; next = this.#mailbox.shift()) await this.#step(next.event, next.source);
+    const turn = this.#trace;
+    try {
+      for (let next = this.#mailbox.shift(); next; next = this.#mailbox.shift()) {
+        this.#trace = next.traceId ?? turn;
+        await this.#step(next.event, next.source);
+      }
+    } finally {
+      this.#trace = turn;
+    }
   }
 
   async #fireTimers() {
@@ -668,8 +683,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       if (!this.#timers.delete(key)) continue;
       const event = { type: "xstate.timer", ...timer } as AnyEvent;
       const owner = this.#names.get(address) ?? address;
-      // A timer fires in the trace that set it.
-      if (traceId) this.#trace = traceId;
+      // A timer fires in the trace that set it, or in none.
+      this.#trace = traceId;
       if (address === durable.rootAddress) {
         await this.#step(event, owner);
         continue;
@@ -694,7 +709,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     const { kv } = this.lifecycle.storage;
     const saved = kv.get<Saved | Legacy>(STORAGE_KEY);
     // Journals from older versions (a table, or inline in the checkpoint) move into the log once.
-    const head = await this.#log.open(saved?.journal);
+    const head = await this.#log.open(saved?.journal, Boolean(saved));
     if (!this.lifecycle.jobs.get(PRUNE_JOB)) {
       this.#pending.push(this.lifecycle.jobs.push({ id: PRUNE_JOB, fn: "prune-journal", time: Date.now() + DAY_MS }));
     }
@@ -703,6 +718,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     this.#mailbox = [];
     this.#outgoing = [];
     this.#timers = new Map(Object.entries(saved && "timers" in saved ? saved.timers : {}));
+    this.#childTraces = new Map(Object.entries(saved && "traces" in saved ? (saved.traces ?? {}) : {}));
     this.#wakeAt = this.lifecycle.jobs.get(WAKE_JOB)?.time;
     this.#journal = await this.#log.recent(this.#options.journalSize ?? 120);
     this.#fresh = [];
@@ -768,7 +784,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       waitForEvent: () => new Promise(() => {}),
       enqueueRootEvent: (source, event) => {
         if (!live()) return;
-        this.#mailbox.push({ event, source: source && (this.#names.get(source.address) ?? source.id) });
+        const traceId = this.#trace ?? (source && this.#childTraces.get(source.address));
+        this.#mailbox.push({ event, source: source && (this.#names.get(source.address) ?? source.id), traceId });
         if (!this.#inTurn) this.#kick();
       },
       scheduleTimer: (source, timer, delay) => {
@@ -776,7 +793,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
         const key = keyOf(source, timer);
         // A restored timer keeps the deadline already accepted.
         if (this.#timers.has(key)) return;
-        const traceId = this.#trace ?? this.#lastTrace;
+        const traceId = this.#trace ?? this.#childTraces.get(source.address);
         this.#timers.set(key, { address: source.address, timer, at: Date.now() + delay, ...(traceId ? { traceId } : {}) });
       },
       cancelTimer: (source, timer) => {
@@ -800,6 +817,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     const ref = event.actorRef;
     if (event.type === "@xstate.actor") {
       this.#names.set(ref.address, ref.address === this.#durable?.rootAddress ? this.#logic.id : ref.id);
+      // A child started in a turn belongs to its trace. Restored children keep the saved one.
+      if (this.#trace && ref.address !== this.#durable?.rootAddress) this.#childTraces.set(ref.address, this.#trace);
       return;
     }
     if (event.type !== "@xstate.transition" || !event.event || !event.snapshot) return;
@@ -816,7 +835,9 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     const unhandled = previous === event.snapshot;
     if (type === "xstate.snapshot.actor" || (unhandled && type.startsWith("xstate."))) return;
     const kind = this.#restoring && type === "xstate.init" ? "restored" : unhandled ? "unhandled" : "transition";
+    const traceId = this.#trace ?? this.#childTraces.get(ref.address);
     const entry = this.#record({
+      ...(traceId ? { traceId } : {}),
       kind,
       actor,
       event: journaled,
@@ -877,7 +898,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   }
 
   #record(entry: Omit<JournalEntry, "seq" | "at">) {
-    const traceId = entry.traceId ?? this.#trace ?? this.#lastTrace;
+    // Rows recorded outside a turn have no trace unless their caller passes one.
+    const traceId = entry.traceId ?? this.#trace;
     // The incoming message's id goes on the rows from its sender: the transition it caused, or a duplicate.
     const messageId = entry.messageId ?? (this.#incoming && entry.source === this.#incoming.from ? this.#incoming.messageId : undefined);
     const recorded: JournalEntry = {
@@ -909,38 +931,57 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     for (const e of this.#fresh.slice(at + 1)) e.seq = ++seq;
   }
 
-  /** Checkpoint, journal entries, inbox, outbox jobs and the wake job, in one SQLite transaction. */
-  #save() {
+  /**
+   * Checkpoint, journal entries, inbox, outbox jobs and the wake job, in one SQLite transaction.
+   * The journal append is awaited inside it, so a failed append rolls the checkpoint back too.
+   * A failed save reboots from the last checkpoint, then throws.
+   */
+  async #save() {
     if (!this.#durable || !this.#state) return;
-    const checkpoint = this.#durable.checkpoint(this.#state as SnapshotFrom<TLogic>);
+    const state = this.#state as SnapshotFrom<TLogic>;
+    const checkpoint = this.#durable.checkpoint(state);
     const { kv } = this.lifecycle.storage;
-    const entries = this.#undoable();
-    this.lifecycle.storage.transactionSync(() => {
-      kv.put(STORAGE_KEY, {
-        checkpoint,
-        timers: Object.fromEntries(this.#timers),
-        seq: this.#seq,
-        inbox: this.#inbox,
-        deadLetters: this.#deadLetters,
-      } satisfies Saved);
-      if (this.#creating) kv.put(INPUT_KEY, this.#creating);
-      if (entries.length) this.#log.append(entries, this.#doc);
-      for (const { id, delivery, time, parked } of this.#outgoing.splice(0)) {
-        const push = this.lifecycle.jobs.push({
-          id,
-          fn: "deliver",
-          time,
-          payload: delivery,
-          retry: { maxAttempts: 5, baseDelayMs: 250, maxDelayMs: 10_000 },
-        });
-        // The row is inserted synchronously; a rejection here means it was not.
-        this.#pending.push(push.catch((error: unknown) => this.#deadLetter(delivery, `Outbox write failed: ${String(error)}`)));
-        if (parked) {
-          this.#pending.push(this.#park({ token: id, to: `${delivery.binding}/${delivery.name}`, eventType: delivery.event.type }));
+    const entries = this.#undoable(this.#actors(checkpoint));
+    const outgoing = this.#outgoing.splice(0);
+    // Children that stopped don't need their trace any more.
+    const traces = Object.fromEntries([...this.#childTraces].filter(([address]) => this.#durable!.getActorRef(state, address)));
+    let head: JournalHead | undefined;
+    try {
+      await this.lifecycle.storage.transaction(async () => {
+        kv.put(STORAGE_KEY, {
+          checkpoint,
+          timers: Object.fromEntries(this.#timers),
+          traces,
+          seq: this.#seq,
+          inbox: this.#inbox,
+          deadLetters: this.#deadLetters,
+        } satisfies Saved);
+        if (this.#creating) kv.put(INPUT_KEY, this.#creating);
+        // `jobs.push` inserts its row before it first awaits, so these rows are written here,
+        // before this callback's first await; only the alarm is set after the commit.
+        for (const { id, delivery, time, parked } of outgoing) {
+          const push = this.lifecycle.jobs.push({
+            id,
+            fn: "deliver",
+            time,
+            payload: delivery,
+            retry: { maxAttempts: 5, baseDelayMs: 250, maxDelayMs: 10_000 },
+          });
+          this.#pending.push(push.catch((error: unknown) => this.#deadLetter(delivery, `Outbox write failed: ${String(error)}`)));
+          if (parked) {
+            this.#pending.push(this.#park({ token: id, to: `${delivery.binding}/${delivery.name}`, eventType: delivery.event.type }));
+          }
         }
-      }
-      this.#armWake(checkpoint);
-    });
+        this.#armWake(checkpoint);
+        if (entries.length) head = await this.#log.append(entries, this.#doc);
+      });
+    } catch (error) {
+      this.#log.reload();
+      await this.#boot();
+      throw error;
+    }
+    this.#childTraces = new Map(Object.entries(traces));
+    if (head) this.#log.adopt(head);
     if (this.#options.wideEvents !== false) for (const e of entries) console.log(wideEvent(this.#self, e));
     this.#journal.push(...this.#fresh.splice(0));
     const max = this.#options.journalSize ?? 120;
@@ -952,10 +993,10 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
    * patch from the state after it back to the one before. The last entry ends at the checkpoint,
    * so anything the running doc missed (a child that stopped, say) is undone with it.
    */
-  #undoable(): JournalEntry[] {
+  #undoable(actors: ActorView[]): JournalEntry[] {
     const entries = this.#fresh;
     if (!entries.length) return entries;
-    const final = docOf(this.#actors());
+    const final = docOf(actors);
     let before = this.#log.head.doc;
     entries.forEach((e, i) => {
       const cause = this.#causes.get(e);
@@ -1028,9 +1069,9 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     return (this.#state as { value?: unknown }).value;
   }
 
-  #actors(): ActorView[] {
+  #actors(checkpoint?: DurableCheckpoint): ActorView[] {
     if (!this.#state) return [];
-    const persisted = toJSON(this.#durable!.checkpoint(this.#state as SnapshotFrom<TLogic>).snapshot) as unknown as PersistedLike;
+    const persisted = toJSON((checkpoint ?? this.#durable!.checkpoint(this.#state as SnapshotFrom<TLogic>)).snapshot) as unknown as PersistedLike;
     const root: ActorView = {
       id: this.#logic.id,
       src: this.#logic.id,
@@ -1117,6 +1158,11 @@ type PersistedLike = {
   context?: Record<string, unknown>;
   children?: Record<string, { src?: string; snapshot?: PersistedLike }>;
 };
+
+/** A trace id from outside: a non-empty string of at most 128 characters, else none. */
+function validTrace(id: unknown): string | undefined {
+  return typeof id === "string" && id.length > 0 && id.length <= 128 ? id : undefined;
+}
 
 /** Actors as the journal's undo patches address them: children keyed by id. */
 function docOf([root, ...children]: ActorView[]): JournalDoc {

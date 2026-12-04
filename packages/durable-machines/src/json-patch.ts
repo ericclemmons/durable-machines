@@ -8,7 +8,10 @@ const escape = (key: string) => key.replaceAll("~", "~0").replaceAll("/", "~1");
 const unescape = (token: string) => token.replaceAll("~1", "/").replaceAll("~0", "~");
 const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 
-/** The operations that turn `from` into `to`. Arrays of different lengths are replaced whole. */
+/**
+ * The operations that turn `from` into `to`. Arrays are compared index by index; a longer
+ * one gets `add`s at its tail, a shorter one `remove`s from the end, so a push is one op.
+ */
 export function diff(from: unknown, to: unknown, path = "", out: JsonPatch = []): JsonPatch {
   if (same(from, to)) return out;
   if (isObject(from) && isObject(to)) {
@@ -19,8 +22,11 @@ export function diff(from: unknown, to: unknown, path = "", out: JsonPatch = [])
     }
     return out;
   }
-  if (Array.isArray(from) && Array.isArray(to) && from.length === to.length) {
-    to.forEach((value, i) => diff(from[i], value, `${path}/${i}`, out));
+  if (Array.isArray(from) && Array.isArray(to)) {
+    const shared = Math.min(from.length, to.length);
+    for (let i = 0; i < shared; i++) diff(from[i], to[i], `${path}/${i}`, out);
+    for (let i = shared; i < to.length; i++) out.push({ op: "add", path: `${path}/${i}`, value: to[i] });
+    for (let i = from.length - 1; i >= shared; i--) out.push({ op: "remove", path: `${path}/${i}` });
     return out;
   }
   out.push({ op: "replace", path, value: to });

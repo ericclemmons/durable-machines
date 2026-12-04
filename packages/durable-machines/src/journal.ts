@@ -14,7 +14,7 @@ import { applyPatch } from "./json-patch.ts";
 /** What `at()` patches: actors keyed by id, so a patch touches only the actor that moved. */
 export type JournalDoc = { root: ActorView | null; children: Record<string, ActorView> };
 
-type Head = {
+export type JournalHead = {
   /** The newest saved entry. */
   seq: number;
   /** The log offset of seq 1. */
@@ -29,14 +29,22 @@ type Head = {
 };
 
 const HEAD_KEY = "xstate:journal";
+/** How far a move from the older table got, while it runs. */
+const MIGRATION_KEY = "xstate:journal-migration";
+type Migration = { base: number; moved: number; afterSeq: number };
 const LEGACY_TABLE = "xstate_journal";
 /** Records per append and per read. */
 const BATCH = 500;
+/** `at()` walks back at most this many entries. */
+const MAX_REWIND = 5_000;
 export const DAY_MS = 24 * 3600_000;
 /** How long journal entries are kept, unless `journal.maxAgeMs` says otherwise. */
 export const JOURNAL_MAX_AGE_MS = 30 * DAY_MS;
 
 export const EMPTY_DOC: JournalDoc = { root: null, children: {} };
+
+/** Cold storage for trimmed entries. With `clear`, `reset()` deletes the segments it wrote too. */
+export type JournalColdStorage = LogColdStorage<JournalEntry> & { clear?(): Promise<void> };
 
 export type JournalOptions = {
   /** Entries older than this are trimmed once a day. Defaults to 30 days. */
@@ -45,15 +53,24 @@ export type JournalOptions = {
    * Where trimmed entries go instead of being deleted, such as R2 (see `r2JournalStorage`).
    * `history()` and `history.at()` read them back. Without it, trimmed entries are deleted.
    */
-  cold?: LogColdStorage<JournalEntry>;
+  cold?: JournalColdStorage;
 };
 
 /**
  * Cold storage for the journal in an R2 bucket: one object per flushed segment, under
  * `prefix/<object id>/`. Segments are never overwritten, so a retried flush is harmless.
  */
-export function r2JournalStorage(bucket: R2Bucket, ctx: DurableObjectState, prefix = "durable-machines/journal"): LogColdStorage<JournalEntry> {
+export function r2JournalStorage(bucket: R2Bucket, ctx: DurableObjectState, prefix = "durable-machines/journal"): JournalColdStorage {
   return {
+    clear: async () => {
+      const objectPrefix = `${prefix}/${ctx.id.toString()}/`;
+      for (let cursor: string | undefined; ; ) {
+        const page = await bucket.list({ prefix: objectPrefix, ...(cursor ? { cursor } : {}) });
+        if (page.objects.length) await bucket.delete(page.objects.map((o) => o.key));
+        if (!page.truncated) break;
+        cursor = page.cursor;
+      }
+    },
     write: async ({ channel = "default", records, firstOffset }) => {
       const key = `${prefix}/${ctx.id.toString()}/${encodeURIComponent(channel)}/${firstOffset}`;
       await bucket.put(key, JSON.stringify(records), { onlyIf: { etagDoesNotMatch: "*" } });
@@ -92,17 +109,20 @@ export function wideEvent(owner: string, entry: JournalEntry) {
     at: entry.at,
     ...(entry.cause !== undefined ? { cause: entry.cause } : {}),
     ...(entry.kind === "transition" || entry.kind === "restored" ? { stateFrom: entry.from, stateTo: entry.to } : {}),
-    ...(entry.detail ? { detail: entry.detail } : {}),
+    // A rejected event's detail can quote the event's payload, which stays out of the logs.
+    ...(entry.detail && entry.kind !== "rejected" ? { detail: entry.detail } : {}),
   };
 }
 
 export class Journal {
   readonly #ctx: DurableObjectState;
   readonly #log: DurabilityLog<JournalEntry>;
-  #head: Head | undefined;
+  readonly #cold: JournalColdStorage | undefined;
+  #head: JournalHead | undefined;
 
   constructor(ctx: DurableObjectState, options: JournalOptions = {}) {
     this.#ctx = ctx;
+    this.#cold = options.cold;
     this.#log = new DurabilityLog<JournalEntry>({
       context: ctx,
       channel: "durable-machines.journal",
@@ -112,36 +132,55 @@ export class Journal {
     });
   }
 
-  get head(): Readonly<Head> {
+  get head(): Readonly<JournalHead> {
     if (!this.#head) throw new Error("Journal is not open");
     return this.#head;
   }
 
   /**
    * Load the head. A new journal starts at the log's next offset. Entries in the table older
-   * versions wrote (or inline in the checkpoint) move into the log once, renumbered without gaps.
+   * versions wrote (or inline in the checkpoint) move into the log, renumbered without gaps,
+   * `BATCH` rows per transaction. A progress marker lets a start that was cut off carry on;
+   * the table is dropped at the end. `existing`: the object already has a checkpoint, so
+   * nothing before the first entry this version writes can be rebuilt.
    */
-  async open(inline: ReadonlyArray<JournalEntry> = []): Promise<Readonly<Head>> {
+  async open(inline: ReadonlyArray<JournalEntry> = [], existing = false): Promise<Readonly<JournalHead>> {
     const { kv, sql } = this.#ctx.storage;
-    const saved = kv.get<Head>(HEAD_KEY);
+    const saved = kv.get<JournalHead>(HEAD_KEY);
     if (saved) return (this.#head = saved);
-    const legacy = [...inline];
     const hasTable = sql.exec<{ n: number }>("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?", LEGACY_TABLE).one().n > 0;
-    if (hasTable) {
-      const seen = new Set(legacy.map((e) => e.seq));
-      for (const row of sql.exec<{ entry: string }>(`SELECT entry FROM ${LEGACY_TABLE} ORDER BY seq`)) {
-        const entry = JSON.parse(row.entry) as JournalEntry;
-        if (!seen.has(entry.seq)) legacy.push(entry);
-      }
-      legacy.sort((a, b) => a.seq - b.seq);
+    let progress = kv.get<Migration>(MIGRATION_KEY);
+    if (!progress) {
+      const { nextOffset } = await this.#log.bounds();
+      progress = { base: nextOffset, moved: 0, afterSeq: 0 };
     }
-    const { nextOffset } = await this.#log.bounds();
-    const head: Head = { seq: 0, base: nextOffset, rebuildsFrom: legacy.length ? legacy.length + 1 : 0, doc: EMPTY_DOC };
-    const moved = legacy.map((entry, i) => ({ ...entry, seq: i + 1 }));
+    if (hasTable) {
+      // Inline entries from before the table: the table version copied them in the same way.
+      for (const e of inline) sql.exec(`INSERT OR IGNORE INTO ${LEGACY_TABLE} (seq, at, entry) VALUES (?, ?, ?)`, e.seq, e.at, JSON.stringify(e));
+      for (;;) {
+        const rows = sql.exec<{ seq: number; entry: string }>(`SELECT seq, entry FROM ${LEGACY_TABLE} WHERE seq > ? ORDER BY seq LIMIT ?`, progress.afterSeq, BATCH).toArray();
+        const [last] = rows.slice(-1);
+        if (!last) break;
+        const from = progress;
+        const moved = rows.map((row, i) => ({ ...(JSON.parse(row.entry) as JournalEntry), seq: from.moved + i + 1 }));
+        const next: Migration = { base: from.base, moved: from.moved + moved.length, afterSeq: last.seq };
+        await this.#ctx.storage.transaction(async () => {
+          await this.#write(moved, from.base);
+          kv.put(MIGRATION_KEY, next);
+        });
+        progress = next;
+      }
+    } else if (inline.length && progress.moved === 0) {
+      const moved = inline.map((entry, i) => ({ ...entry, seq: i + 1 }));
+      const base = progress.base;
+      await this.#ctx.storage.transaction(() => this.#write(moved, base));
+      progress = { ...progress, moved: moved.length };
+    }
+    const { base, moved } = progress;
+    const head: JournalHead = { seq: moved, base, rebuildsFrom: moved || existing ? moved + 1 : 0, doc: EMPTY_DOC };
     this.#ctx.storage.transactionSync(() => {
-      this.#appendNow(moved);
-      head.seq = moved.length;
       kv.put(HEAD_KEY, head);
+      kv.delete(MIGRATION_KEY);
       if (hasTable) sql.exec(`DROP TABLE ${LEGACY_TABLE}`);
     });
     this.#head = head;
@@ -149,24 +188,40 @@ export class Journal {
   }
 
   /**
-   * Append saved entries and move the head to `doc`. Synchronous, so it joins the caller's
-   * `transactionSync`: the entries commit with the checkpoint or not at all.
+   * Write saved entries and the head that follows them, and return that head. Call it inside the
+   * turn's `storage.transaction` and await it there, so the entries commit with the checkpoint or
+   * not at all. The journal keeps its current head until `adopt()`, after the transaction commits.
    */
-  append(entries: ReadonlyArray<JournalEntry>, doc: JournalDoc): void {
+  async append(entries: ReadonlyArray<JournalEntry>, doc: JournalDoc): Promise<JournalHead> {
     const head = this.head;
     const last = entries.at(-1);
     if (last && last.seq !== head.seq + entries.length) throw new Error(`Journal entries must follow seq ${head.seq}, got ${entries[0]?.seq}..${last.seq}`);
-    this.#appendNow(entries);
-    this.#head = { ...head, seq: last?.seq ?? head.seq, doc };
-    this.#ctx.storage.kv.put(HEAD_KEY, this.#head);
+    await this.#write(entries, head.base);
+    const next = { ...head, seq: last?.seq ?? head.seq, doc };
+    this.#ctx.storage.kv.put(HEAD_KEY, next);
+    return next;
   }
 
-  // `DurabilityLog.append` writes in one transactionSync before its first await; its result only reports.
-  #appendNow(entries: ReadonlyArray<JournalEntry>) {
+  /** Use `head` from an `append()` whose transaction committed. */
+  adopt(head: JournalHead): void {
+    this.#head = head;
+  }
+
+  /** Go back to the stored head, after a transaction that called `append()` rolled back. */
+  reload(): void {
+    this.#head = this.#ctx.storage.kv.get<JournalHead>(HEAD_KEY) ?? this.#head;
+  }
+
+  /** Append, and fail unless every entry landed at its own offset: `base + seq - 1`. */
+  async #write(entries: ReadonlyArray<JournalEntry>, base: number) {
     for (let i = 0; i < entries.length; i += BATCH) {
-      const batch = entries.slice(i, i + BATCH).map((body) => ({ body, deduplicationKey: `seq:${body.seq}` }));
-      void this.#log.append(batch).then((result) => {
-        if (!result.success) console.error("DurableMachine: journal append failed", result.error);
+      const batch = entries.slice(i, i + BATCH);
+      // Keyed by base too: seqs start over after `clear()` or a move from the old table.
+      const result = await this.#log.append(batch.map((body) => ({ body, deduplicationKey: `${base}:${body.seq}` })));
+      if (!result.success) throw new Error(`Journal append failed: ${result.error.message}`);
+      result.value.forEach((offset, j) => {
+        const { seq } = batch[j]!;
+        if (offset !== base + seq - 1) throw new Error(`Journal entry ${seq} landed at offset ${offset}, not ${base + seq - 1}`);
       });
     }
   }
@@ -181,7 +236,8 @@ export class Journal {
     for (let offset = start; offset < end && out.length < limit; ) {
       const page = await this.#read(offset, Math.min(BATCH, limit - out.length));
       if (!page.length) break;
-      out.push(...page.map((r) => r.body).filter((e) => e.seq <= head.seq));
+      // Only records where they belong: anything else isn't this journal's entry for that seq.
+      out.push(...page.filter((r) => r.body.seq === r.offset - head.base + 1 && r.body.seq <= head.seq).map((r) => r.body));
       offset = page.at(-1)!.offset + 1;
     }
     return out;
@@ -212,15 +268,16 @@ export class Journal {
   /**
    * The object right after entry `seq`: the head with every newer entry's undo applied,
    * newest first. `cached` are recent entries already in memory, to skip reading them.
-   * Undefined when an entry it needs was trimmed or has no undo patch.
+   * Undefined when an entry it needs was trimmed or has no undo patch, or when it is more
+   * than `MAX_REWIND` entries back.
    */
   async at(seq: number, cached: ReadonlyArray<JournalEntry> = []): Promise<ObjectState | undefined> {
     const head = this.head;
     if (!Number.isInteger(seq) || seq < 0 || seq > head.seq) return undefined;
-    if (seq < head.rebuildsFrom) return undefined;
+    if (seq < head.rebuildsFrom || head.seq - seq > MAX_REWIND) return undefined;
     const [first] = cached;
     const newer = first && first.seq <= seq + 1 ? cached.filter((e) => e.seq > seq && e.seq <= head.seq) : await this.read(seq + 1, head.seq - seq);
-    if (newer.length !== head.seq - seq) return undefined;
+    if (newer.length !== head.seq - seq || newer.some((e, i) => e.seq !== seq + 1 + i)) return undefined;
     let doc = head.doc;
     for (const entry of newer.toReversed()) {
       if (!entry.undo) return undefined;
@@ -234,11 +291,12 @@ export class Journal {
     return this.#log.trim();
   }
 
-  /** Delete every entry, so the next one is seq 1 again. */
+  /** Delete every entry, cold segments included, so the next one is seq 1 again. */
   async clear(): Promise<void> {
     const { nextOffset } = await this.#log.bounds();
     while ((await this.#log.discardBefore(nextOffset, BATCH)) > 0) {}
     await this.#log.forgetColdBefore(nextOffset);
+    await this.#cold?.clear?.();
     this.#head = { seq: 0, base: nextOffset, rebuildsFrom: 0, doc: EMPTY_DOC };
     this.#ctx.storage.kv.put(HEAD_KEY, this.#head);
   }
