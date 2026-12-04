@@ -162,6 +162,34 @@ describe("messages", () => {
       }),
     });
 
+  it("delivers once when two deliver runs overlap", async () => {
+    // A run that timed out is retried while it still goes on. Here the first send is slow and
+    // succeeds; a second run on its own would fail fast and, on its last attempt, give up.
+    const orderId = "overlap";
+    await setPace(orderId, 60_000, 0);
+    let sends = 0;
+    faultPayment((real) => ({
+      getByName: (name) => ({
+        send: async (event, envelope) => {
+          sends++;
+          if (sends > 1) throw new Error("connection reset");
+          await scheduler.wait(500);
+          return real.getByName(name).send(event, envelope);
+        },
+      }),
+    }));
+    await checkout(orderId, "4242");
+    await runInDurableObject(env.Order.getByName(orderId), async (order: Order, state) => {
+      state.storage.sql.exec("UPDATE xstate_outbox SET due = 0, attempts = 4");
+      const deliverDue = (order.machine as unknown as Record<symbol, () => Promise<void>>)[Symbol.for("durable-machines.deliverDue")]!.bind(order.machine);
+      await Promise.all([deliverDue(), deliverDue()]);
+    });
+    expect(sends).toBe(1);
+    const view = await orderIn(orderId, "confirmed");
+    expect(view.root.value).toBe("confirmed");
+    expect(view.journal.filter((e) => e.kind === "dead-letter" || e.event.type === "outbox.failed")).toEqual([]);
+  });
+
   it("confirms a declined order when the Payment took the charge after all", async () => {
     // The outbox gives up within 4 s; the Payment's 5 s pace makes its answer come later.
     const orderId = "lost-answer";

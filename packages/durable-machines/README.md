@@ -53,6 +53,8 @@ await env.Transfer.getByName("t-42").send({ type: "transfer.cleared" });
 ## Upgrading to 0.3
 
 - **The machine owns `alarm()`.** Remove any `alarm()` method from your Durable Object class; the constructor throws if one is there. For scheduled work of your own, attach a `durability` helper with `{ context: this.ctx }`: it joins the machine's scheduler.
+- **No way back to 0.2.** After an object starts on 0.3, its waiting messages live in `xstate_outbox` and `durability` owns its alarm. 0.2 reads neither, so those messages would never go out and its timers would never fire. Roll forward instead.
+- **No Lifecycle jobs.** `machine.use()` throws for a capability with `onJob`. Schedule with a `durability` helper instead.
 - **Nothing to migrate by hand.** Outbox messages waiting as Lifecycle jobs move to the new `xstate_outbox` table on the object's first start and are delivered from there, once.
 
 ## Upgrading to 0.2
