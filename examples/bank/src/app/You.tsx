@@ -1,15 +1,13 @@
 import { Badge, Button, Select, Text } from "@cloudflare/kumo";
 import { ArrowDownIcon, ArrowUpIcon, PaperPlaneTiltIcon, SnowflakeIcon } from "@phosphor-icons/react";
 import { useState } from "react";
+import { Schema } from "effect";
 import type { SendResult } from "durable-machines/protocol";
 import { formatValue, Notice, useView, type NoticeValue } from "@durable-machines/inspector";
+import { AccountContext, BankContext } from "../machines/schema";
 
-type AccountContext = {
-  balance: number;
-  holds: Record<string, number>;
-  notice: string | null;
-  ledger: Array<{ id: string; kind: string; amount: number; counterparty: string | null; status: string }>;
-};
+const decodeAccount = Schema.decodeUnknownSync(AccountContext);
+const decodeBank = Schema.decodeUnknownSync(BankContext);
 
 const AMOUNTS = [10, 25, 150];
 const RANDOM = "__random";
@@ -28,9 +26,9 @@ export function You({ accountId }: { accountId: string }) {
   const [notice, setNotice] = useState<NoticeValue>();
   const [busy, setBusy] = useState(false);
 
-  const context = view?.root.context as AccountContext | undefined;
+  const context = view && decodeAccount(view.root.context);
   const frozen = view?.root.value === "frozen";
-  const others = ((bank?.root.context as { accounts?: string[] } | undefined)?.accounts ?? []).filter((a) => a !== accountId);
+  const others = ((bank && decodeBank(bank.root.context).accounts) ?? []).filter((a) => a !== accountId);
   const held = Object.values(context?.holds ?? {}).reduce((a, b) => a + b, 0);
 
   const run = async (body: Record<string, unknown>, label: string) => {

@@ -1,20 +1,7 @@
 import { Schema } from "effect";
 import { setup } from "xstate";
 import { standardSchemaValidator } from "xstate/validation";
-import { CLEARING_MS, OutboxFailed, std } from "./schema";
-
-const Waiting = Schema.Struct({ transferId: Schema.String, amount: Schema.Number });
-
-const BankContext = Schema.Struct({
-  /** Transfers waiting to clear, oldest first. The first one is clearing. */
-  queue: Schema.Array(Waiting),
-  /** Accounts that visited, newest first, so visitors can pay each other. */
-  accounts: Schema.Array(Schema.String),
-  completed: Schema.Number,
-  refunded: Schema.Number,
-  volume: Schema.Number,
-});
-type BankContext = typeof BankContext.Type;
+import { BankContext, CLEARING_MS, OutboxFailed, std, Waiting } from "./schema";
 
 const seen = (context: BankContext, accountId: string) => [accountId, ...context.accounts.filter((a) => a !== accountId)].slice(0, 40);
 
