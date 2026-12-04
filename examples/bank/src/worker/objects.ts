@@ -44,6 +44,8 @@ export class Transfer extends DurableObject<Env> {
       toBank: (event) => this.machine.deliver("Bank", "global", event),
     },
     pace: PACE,
+    // A finished transfer's storage goes 30 days later.
+    deleteWhenDone: true,
   });
 
   send(event: EventFromLogic<typeof transferMachine> | ({ type: "transfer.start" } & typeof TransferStart.Type), envelope?: Envelope) {

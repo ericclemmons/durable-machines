@@ -9,7 +9,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "check:graph": "jiti scripts/check-graph.ts",
-    "check": "tsc --noEmit && pnpm check:graph"
+    "check:versions": "jiti scripts/check-versions.ts",
+    "check": "tsc --noEmit && pnpm check:graph && pnpm check:versions"
   },
   "dependencies": {
     "@cloudflare/kumo": "^2.19.0",

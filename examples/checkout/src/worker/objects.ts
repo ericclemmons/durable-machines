@@ -28,6 +28,8 @@ export class Order extends DurableObject<Env> {
     traceId: (_event, orderId) => orderId,
     actions: { toPayment: (event) => this.machine.deliver("Payment", event.orderId, event) },
     pace: PACE,
+    // A refunded order is final: its storage goes 30 days later.
+    deleteWhenDone: true,
   });
 
   send(event: EventFromLogic<typeof orderMachine>, envelope?: Envelope) {
