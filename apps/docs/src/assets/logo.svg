@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Saved state</title>
+  <desc>XState's initial-state dot and arrow into a white filled state, with two white outlines stacked under it on Cloudflare orange.</desc>
+  <defs>
+    <!-- The state and its two saved copies share this geometry; only the Y translation changes. -->
+    <rect id="state" x="430" y="220" width="370" height="340" rx="104"/>
+  </defs>
+  <rect width="1024" height="1024" fill="#f38020"/>
+  <g transform="translate(36 30)" stroke-linejoin="round" stroke-linecap="round">
+    <!-- Lowest outline, drawn first. -->
+    <use href="#state" transform="translate(0 200)" fill="none" stroke="white" stroke-width="30"/>
+    <!-- Orange fill and wide stroke hide the touching parts of the lowest layer. -->
+    <use href="#state" transform="translate(0 100)" fill="#f38020" stroke="#f38020" stroke-width="90"/>
+    <use href="#state" transform="translate(0 100)" fill="none" stroke="white" stroke-width="30"/>
+    <use href="#state" fill="white"/>
+    <!-- The initial state: a dot and an arrow into the state. -->
+    <circle cx="210" cy="390" r="74" fill="white"/>
+    <path d="M284 390 H360" fill="none" stroke="white" stroke-width="56"/>
+    <path d="M350 318 L424 390 L350 462 Z" fill="white" stroke="white" stroke-width="20"/>
+  </g>
+</svg>
