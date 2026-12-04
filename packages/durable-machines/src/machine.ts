@@ -758,11 +758,14 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       }),
     );
     // Rows past the batch are due now: the alarm comes straight back for them. Rows another run
-    // is still sending don't count: they may be long overdue, which would loop this alarm.
-    const waiting = this.#rows();
-    const next = waiting.find((row) => !this.#inFlight.has(row.id))?.due ?? (waiting.length ? Date.now() + RETRY_BASE_MS : undefined);
-    this.#deliverAt = next;
-    if (next !== undefined) await this.#alarms.deliver(next);
+    // is still sending don't count: they may be long overdue, which would loop this alarm. That
+    // run sets the alarm when it finishes, and `onStart` does if an eviction cuts it off.
+    const sending = [...this.#inFlight];
+    const [row] = this.#ctx.storage.sql
+      .exec<{ due: number }>(`SELECT due FROM ${OUTBOX_TABLE} WHERE id NOT IN (${sending.map(() => "?").join(", ")}) ORDER BY due LIMIT 1`, ...sending)
+      .toArray();
+    this.#deliverAt = row?.due;
+    if (row) await this.#alarms.deliver(row.due);
   }
 
   /**
