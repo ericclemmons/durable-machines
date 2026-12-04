@@ -361,7 +361,10 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     return this;
   }
 
-  /** Tests run a `deliver` pass directly with this, to make two of them overlap. */
+  /**
+   * Tests run a `deliver` pass directly with this, to make two of them overlap.
+   * @internal Not part of the API: left out of the published types.
+   */
   [Symbol.for("durable-machines.deliverDue")](): Promise<void> {
     return this.#deliverDue();
   }
@@ -661,10 +664,12 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
         }
       }),
     );
-    // Rows past the batch are due now: the alarm comes straight back for them.
-    const [next] = this.#rows("", "LIMIT 1");
-    this.#deliverAt = next?.due;
-    if (next) await this.#alarms.deliver(next.due);
+    // Rows past the batch are due now: the alarm comes straight back for them. Rows another run
+    // is still sending don't count: they may be long overdue, which would loop this alarm.
+    const waiting = this.#rows();
+    const next = waiting.find((row) => !this.#inFlight.has(row.id))?.due ?? (waiting.length ? Date.now() + RETRY_BASE_MS : undefined);
+    this.#deliverAt = next;
+    if (next !== undefined) await this.#alarms.deliver(next);
   }
 
   /**
