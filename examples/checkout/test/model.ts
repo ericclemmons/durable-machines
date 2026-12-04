@@ -9,7 +9,7 @@ import type { EventFromLogic, SnapshotFrom } from "xstate";
 import { getAdjacencyMap, getAllOwnEvents, type StatePath } from "xstate/graph";
 import { orderMachine } from "../src/machines/order";
 import { paymentMachine } from "../src/machines/payment";
-import { CATALOG, TIMEOUT, type Address, type Card } from "../src/machines/schema";
+import { CATALOG, DECLINED_ERROR, MAX_TRIES, TIMEOUT, type Address, type Card } from "../src/machines/schema";
 
 type OrderSnapshot = SnapshotFrom<typeof orderMachine>;
 type OrderEvent = EventFromLogic<typeof orderMachine>;
@@ -40,6 +40,7 @@ export function shopperEvents(snapshot: OrderSnapshot): OrderEvent[] {
     ...CARDS.map((card): OrderEvent => ({ type: "RETRY", card })),
     { type: "CANCEL" },
     { type: "REFUND" },
+    { type: "CHECK_AGAIN" },
   ];
 }
 
@@ -52,6 +53,8 @@ function orderModelEvents(snapshot: OrderSnapshot): OrderEvent[] {
     ...shopperEvents(snapshot),
     { type: "PAID", chargeId: "ch_test" },
     { type: "FAIL", reason: DECLINED },
+    // The Payment says so after `MAX_TRIES` unanswered tries, minutes of backoff: not run here.
+    { type: "payment.pending", reason: `${TIMEOUT}: no answer in time` },
     { type: "outbox.failed", target: "Payment/test", eventType: "payment.charge", event: {}, reason: "unreachable" },
     { type: "outbox.failed", target: "Payment/test", eventType: "payment.refund", event: {}, reason: "unreachable" },
   ];
@@ -74,10 +77,12 @@ const shopperCases = {
   RETRY: CARDS.map((card) => ({ card })),
   CANCEL: [{}],
   REFUND: [{}],
+  CHECK_AGAIN: [{}],
   PAID: (snapshot: OrderSnapshot) => (snapshot.value === "payment" && snapshot.context.card !== "0002" ? [{ chargeId: "ch_test" }] : []),
   FAIL: (snapshot: OrderSnapshot) => (snapshot.value === "payment" && snapshot.context.card === "0002" ? [{ reason: DECLINED }] : []),
-  // Needs a fault: durable.test.ts causes it.
+  // Need a fault: durable.test.ts causes the first.
   "outbox.failed": [],
+  "payment.pending": [],
 };
 
 export type Path = StatePath<OrderSnapshot, OrderEvent> & { name: string };
@@ -133,25 +138,31 @@ export function orderUniverse() {
 
 /**
  * The Payment's events, from its own definition. `outbox.failed` needs an
- * unreachable Order, and the stand-in provider never fails a refund, so the
- * running system can't cause either.
+ * unreachable Order, the stand-in provider never fails a refund, and it times out
+ * only once (on the first try), so the running system causes none of those, nor
+ * `unconfirmed` and its `payment.check`.
  */
 function paymentEvents(snapshot: PaymentSnapshot, runtime: boolean) {
   return (getAllOwnEvents(snapshot) as Array<{ type: string }>).flatMap((event): Array<{ type: string; [key: string]: unknown }> => {
     if (event.type === "payment.charge") return CARDS.map((card) => ({ type: event.type, orderId: "test", amount: MUG.price, card, attempt: 1 }));
     if (event.type === "payment.refund") return [{ type: event.type, orderId: "test" }];
+    if (event.type === "payment.check") return runtime ? [] : [{ type: event.type, orderId: "test" }];
     if (event.type.startsWith("xstate.done.actor")) return [{ ...event, output: { chargeId: "ch_test", refundId: "re_test" } }];
     if (event.type.startsWith("xstate.error.actor")) {
       if (runtime && snapshot.value === "refunding") return [];
-      return [`${TIMEOUT}: no answer in time`, DECLINED].map((error) => ({ ...event, error }));
+      const timeout = { name: "ProviderTimeout", message: `${TIMEOUT}: no answer in time` };
+      const declined = { name: DECLINED_ERROR, message: DECLINED };
+      const errors = runtime ? [snapshot.context.tries === 0 ? timeout : undefined, declined].filter(Boolean) : [timeout, declined];
+      return errors.map((error) => ({ ...event, error }));
     }
     if (event.type === "outbox.failed") return runtime ? [] : [{ type: event.type, target: "Order/test", eventType: "PAID", event: {}, reason: "unreachable" }];
     return [event];
   });
 }
 
-// A timeout retries until the provider answers, so `tries` has no bound: only "tried before" counts.
-const paymentKey = (snapshot: PaymentSnapshot) => JSON.stringify([snapshot.value, snapshot.context.tries > 0, snapshot.context.card, snapshot.context.reason !== null]);
+// From `MAX_TRIES - 1` on, every unanswered try ends in `unconfirmed`, so more tries are the same state.
+const paymentKey = (snapshot: PaymentSnapshot) =>
+  JSON.stringify([snapshot.value, Math.min(snapshot.context.tries, MAX_TRIES - 1), snapshot.context.card, snapshot.context.reason !== null]);
 
 /** Every state and state-changing transition of the Payment, and the ones a test can reach. */
 export function paymentUniverse() {

@@ -42,7 +42,11 @@ export type OperationCall<TInput> = {
 export type Operation<TInput, TOutput, TError = unknown> = {
   /** One attempt. Return an Effect (preferred) or a Promise. */
   run: (call: OperationCall<TInput>) => Effect.Effect<TOutput, TError> | Promise<TOutput>;
-  idempotencyKey: (input: TInput, objectId: string) => string;
+  /**
+   * `epoch` changes on every `reset()` (it is `"0"` until the first one). Put it in the key, so
+   * a reset object that does the same work again isn't answered with the provider's old result.
+   */
+  idempotencyKey: (input: TInput, objectId: string, run: { epoch: string }) => string;
   /** Defaults to `<idempotencyKey>:<input.try ?? 0>`. */
   operationId?: (input: TInput, idempotencyKey: string) => string;
   /**
@@ -91,6 +95,7 @@ class Terminal extends NonRetryableError {
 }
 
 const LAST_PREFIX = "xstate:last:";
+const EPOCH_KEY = "xstate:epoch";
 /** Attempts kept, on top of `retries`, for attempts an eviction cut off. */
 const INTERRUPTED_ATTEMPTS = 2;
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
@@ -133,16 +138,21 @@ export class MachineOperations {
     return Object.fromEntries(Object.keys(this.#specs).map((name) => [name, createAsyncLogic({ run: ({ input, signal }) => this.#invoke(name, input, signal) })]));
   }
 
-  /** For `reset()`: forget every operation and last-known value. */
+  /**
+   * For `reset()`: forget every operation and last-known value, and start a new epoch. It is
+   * random, not a count, so it is new even after `deleteAll()` cleared the last one.
+   */
   async reset() {
     await this.#durability.purgeBefore(Date.now() + 1);
     const { kv } = this.#ctx.storage;
     for (const [key] of kv.list({ prefix: LAST_PREFIX })) kv.delete(key);
+    kv.put(EPOCH_KEY, crypto.randomUUID().slice(0, 8));
   }
 
   #ids(name: string, input: unknown) {
     const spec = this.#specs[name]!;
-    const idempotencyKey = spec.idempotencyKey(input, this.#objectId());
+    const epoch = this.#ctx.storage.kv.get<string>(EPOCH_KEY) ?? "0";
+    const idempotencyKey = spec.idempotencyKey(input, this.#objectId(), { epoch });
     const tried = (input as { try?: unknown } | null)?.try;
     const operationId = spec.operationId?.(input, idempotencyKey) ?? `${idempotencyKey}:${typeof tried === "number" ? tried : 0}`;
     return { idempotencyKey, operationId };
@@ -159,11 +169,20 @@ export class MachineOperations {
     const controller = new AbortController();
     const stop = () => controller.abort(signal.reason);
     signal.addEventListener("abort", stop);
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    // The time left, so a hold pauses the timeout instead of restarting it.
+    let left = ms;
+    let timer: { id: ReturnType<typeof setTimeout>; at: number } | undefined;
+    let ended = false;
     const start = () => {
-      timer = setTimeout(() => controller.abort(new OperationTimeoutError(operationId, ms)), ms);
+      if (ended || timer || controller.signal.aborted) return;
+      timer = { id: setTimeout(() => controller.abort(new OperationTimeoutError(operationId, ms)), left), at: Date.now() };
     };
-    const pause = () => timer && clearTimeout(timer);
+    const pause = () => {
+      if (!timer) return;
+      clearTimeout(timer.id);
+      left = Math.max(0, left - (Date.now() - timer.at));
+      timer = undefined;
+    };
     const hold = async (to: string, eventType: string) => {
       pause();
       try {
@@ -191,6 +210,7 @@ export class MachineOperations {
       if (!retryable || attempt >= (spec.retries ?? 1)) throw new Terminal(error);
       throw error;
     } finally {
+      ended = true;
       pause();
       signal.removeEventListener("abort", stop);
     }
@@ -206,6 +226,7 @@ export class MachineOperations {
     const { idempotencyKey, operationId } = this.#ids(name, input);
     const operation = this.#durability[name] as DurableOperation<(call: DurableCall<unknown>) => unknown>;
     await operation({ id: operationId, payload: input });
+    if (!this.#specs[name]!.operationId) this.#forgetEarlierTries(idempotencyKey, operationId);
     const result = await this.#settled(operation, operationId, signal);
     const kv = this.#ctx.storage.kv;
     const lastKey = `${LAST_PREFIX}${name}:${idempotencyKey}`;
@@ -221,6 +242,24 @@ export class MachineOperations {
       return last === undefined ? fallback.value : last;
     }
     throw Object.assign(new Error(result.error.message), { name: result.error.name });
+  }
+
+  /**
+   * A new try means the machine is done with the earlier ones: drop their settled rows, so a
+   * long run of retries doesn't pile them up. durability has no per-id delete, and its
+   * `purgeBefore` would also cut off other running operations, so this deletes from its table.
+   * Only default ids (`<key>:<n>`) are matched.
+   */
+  #forgetEarlierTries(idempotencyKey: string, operationId: string) {
+    const prefix = `${idempotencyKey}:`;
+    this.#ctx.storage.sql.exec(
+      `DELETE FROM durability_calls WHERE channel = 'durable-machines' AND status != 'pending' AND id != ?
+         AND substr(id, 1, ?) = ? AND substr(id, ?) NOT GLOB '*[^0-9]*'`,
+      operationId,
+      prefix.length,
+      prefix,
+      prefix.length + 1,
+    );
   }
 
   async #settled(operation: DurableOperation<(call: DurableCall<unknown>) => unknown>, id: string, signal: AbortSignal): Promise<Result> {

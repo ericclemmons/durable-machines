@@ -263,13 +263,13 @@ describe("operations", () => {
     const payment = await viewOf(payments.getByName(orderId));
     expect(payment.journal.map((e) => `${e.kind} ${JSON.stringify(e.to)}`)).toContain('transition "retrying"');
     const keys = [...provider.outcomes.keys()].filter((key) => key.startsWith(`chargeCard:${orderId}:`));
-    expect(keys).toEqual([`chargeCard:${orderId}:1`]);
+    expect(keys).toEqual([`chargeCard:${orderId}:0:1`]);
     const outcome = provider.outcomes.get(keys[0]!)!;
     expect(outcome._tag === "Success" && outcome.value).toBe(payment.root.context.chargeId);
-    // One durable operation per try.
+    // One durable operation per try. The first try's row goes once the second starts.
     await runInDurableObject(payments.getByName(orderId), (_payment: Payment, state) => {
       const ids = state.storage.sql.exec<{ id: string }>("SELECT id FROM durability_calls ORDER BY id").toArray().map((r) => r.id);
-      expect(ids).toEqual([`chargeCard:${orderId}:1:0`, `chargeCard:${orderId}:1:1`]);
+      expect(ids).toEqual([`chargeCard:${orderId}:0:1:1`]);
     });
   });
 });
@@ -288,9 +288,9 @@ describe("operation failures", () => {
     await runInDurableObject(payments.getByName(orderId), (payment: Payment) => payment.machine.send({ type: "payment.refund", orderId }));
     expect((await paymentIn(orderId, "refunded")).root.value).toBe("refunded");
     await runInDurableObject(payments.getByName(orderId), (_payment: Payment, state) => {
-      const ids = state.storage.sql.exec<{ id: string }>("SELECT id FROM durability_calls WHERE id LIKE 'refundCharge:%' ORDER BY id").toArray().map((r) => r.id);
-      expect(ids).toHaveLength(2);
-      expect(new Set(ids.map((id) => id.split(":").slice(0, 2).join(":"))).size).toBe(1);
+      // The failed try's row went when the second try started.
+      const ids = state.storage.sql.exec<{ id: string }>("SELECT id FROM durability_calls WHERE id LIKE 'refundCharge:%'").toArray().map((r) => r.id);
+      expect(ids).toEqual([`refundCharge:${failed.root.context.chargeId}:2`]);
     });
   });
 
@@ -300,15 +300,53 @@ describe("operation failures", () => {
     // which would let the Order's next attempt charge the card again under a new key.
     const orderId = "op-timeout";
     await setPace(orderId, 0, 0);
-    provider.hangOnce.add(`chargeCard:${orderId}:1`);
+    provider.hang.set(`chargeCard:${orderId}:0:1`, 1);
     await checkout(orderId, "4242");
     const view = await orderIn(orderId, "confirmed", 30_000);
     expect(view.root.value).toBe("confirmed");
     const payment = await viewOf(payments.getByName(orderId));
     expect(payment.journal.map((e) => `${e.kind} ${JSON.stringify(e.to)}`)).toContain('transition "retrying"');
     expect(payment.journal.some((e) => JSON.stringify(e.to) === '"declined"')).toBe(false);
-    expect([...provider.outcomes.keys()].filter((key) => key.startsWith(`chargeCard:${orderId}:`))).toEqual([`chargeCard:${orderId}:1`]);
-    expect(payment.root.context.chargeId).toBe((provider.outcomes.get(`chargeCard:${orderId}:1`) as { value?: string }).value);
+    expect([...provider.outcomes.keys()].filter((key) => key.startsWith(`chargeCard:${orderId}:`))).toEqual([`chargeCard:${orderId}:0:1`]);
+    expect(payment.root.context.chargeId).toBe((provider.outcomes.get(`chargeCard:${orderId}:0:1`) as { value?: string }).value);
+  });
+
+  it("asks again with the same key after a 5xx, and never declines", async () => {
+    const orderId = "unavailable";
+    await setPace(orderId, 0, 0);
+    provider.unavailable = 1;
+    await checkout(orderId, "4242");
+    expect((await orderIn(orderId, "confirmed")).root.value).toBe("confirmed");
+    const payment = await viewOf(payments.getByName(orderId));
+    const to = payment.journal.map((e) => JSON.stringify(e.to));
+    expect(to).toContain('"retrying"');
+    expect(to).not.toContain('"declined"');
+    expect(payment.root.context.reason).toBe("503 Service Unavailable");
+  });
+
+  it("asks again with the same key when evictions use up a try's attempts", async () => {
+    // Each attempt hangs, and the objects stop under it: three times, all the try has.
+    const orderId = "exhausted";
+    const key = `chargeCard:${orderId}:0:1`;
+    await setPace(orderId, 0, 0);
+    provider.hang.set(key, 3);
+    await checkout(orderId, "4242");
+    const attemptOf = () =>
+      runInDurableObject(payments.getByName(orderId), (_payment: Payment, state) =>
+        state.storage.sql.exec<{ attempt: number }>("SELECT attempt FROM durability_calls WHERE id = ?", `${key}:0`).toArray()[0]?.attempt ?? 0,
+      );
+    for (let n = 1; n <= 3; n++) {
+      const end = Date.now() + 4_000;
+      while ((await attemptOf()) < n && Date.now() < end) await scheduler.wait(50);
+      expect(await attemptOf()).toBe(n);
+      await abortAllDurableObjects();
+    }
+    expect((await orderIn(orderId, "confirmed", 30_000)).root.value).toBe("confirmed");
+    const payment = await viewOf(payments.getByName(orderId));
+    const to = payment.journal.map((e) => `${(e.event as { error?: { name?: string } }).error?.name} ${JSON.stringify(e.to)}`);
+    expect(to).toContain('DurableAttemptsExhaustedError "retrying"');
+    expect(to.some((entry) => entry.endsWith('"declined"'))).toBe(false);
+    expect([...provider.outcomes.keys()].filter((k) => k.startsWith(`chargeCard:${orderId}:`))).toEqual([key]);
   });
 
   it("doesn't count time held for the clock against the operation timeout", async () => {

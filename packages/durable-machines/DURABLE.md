@@ -270,11 +270,17 @@ scheduler, channel `durable-machines`. The provided actor registers `<idempotenc
 (a no-op when it exists, as after a restart) and waits for `getResult` to settle, woken by the
 operation's lifecycle events and every second. `run` returns an Effect or a Promise; attempts
 run with `Effect.runPromise(…, { signal })` inside the semaphore permit (if any), and the
-timeout (`OperationTimeoutError`) starts only once the permit is held and stops during `hold`.
+timeout (`OperationTimeoutError`) starts only once the permit is held, pauses during `hold` and
+resumes with the time left, and never restarts once the attempt has ended.
 The scheduler's own attempt timeout is an hour, so every timeout is ours and counts against
 `retries`. A failure past `retries` is a `NonRetryableError` subclass named after the error's
 `_tag`, so `getResult` keeps the tag and the machine handles it; two spare attempts cover attempts
 an eviction cut off.
+
+When a try registers, the settled rows of earlier tries of the same key (`<key>:<n>`) are deleted
+from `durability_calls` directly: durability has no per-id delete, and `purgeBefore` would also
+abort other running operations. `reset()` purges all, deletes `xstate:last:*`, and writes a new
+random `xstate:epoch` (random, so it is new after `deleteAll()` too), passed to `idempotencyKey`.
 
 Limits:
 

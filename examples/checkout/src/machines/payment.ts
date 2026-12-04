@@ -1,7 +1,7 @@
 import { Schema } from "effect";
 import { createAsyncLogic, setup } from "xstate";
 import { standardSchemaValidator } from "xstate/validation";
-import { Card, OutboxFailed, RETRY_MS, std, TIMEOUT } from "./schema";
+import { Card, DECLINED_ERROR, MAX_TRIES, OutboxFailed, RETRY_MAX_MS, RETRY_MS, std } from "./schema";
 
 const PaymentContext = Schema.Struct({
   orderId: Schema.String,
@@ -9,7 +9,7 @@ const PaymentContext = Schema.Struct({
   card: Schema.NullOr(Card),
   /** Which of the Order's attempts this is. */
   attempt: Schema.Number,
-  /** Provider calls for this attempt so far. */
+  /** Provider calls for this attempt so far, less one: each is a try (operation) of the one charge. */
   tries: Schema.Number,
   chargeId: Schema.NullOr(Schema.String),
   /** Refund calls so far; each is a try of the one refund. Optional: older Payments don't have it. */
@@ -37,14 +37,14 @@ export const refundCharge = createAsyncLogic<{ refundId: string }, { chargeId: s
 
 // The conditions, named so the diagram's labels read as the decision they make.
 /**
- * Nobody knows whether the card was charged: the provider or the operation timed out. Only
- * asking again with the same idempotency key finds out, so it never ends in `declined`, where
- * the Order's next attempt would be a new charge.
+ * Only the provider's decline says the card wasn't charged. Anything else (a timeout, a 5xx, a
+ * network error, attempts cut off by evictions) leaves it unknown, and only asking again with
+ * the same idempotency key finds out. Ending those in `declined` would let the Order's next
+ * attempt charge the card again under a new key.
  */
-const outcomeUnknown = (error: unknown) => {
-  const { name, message } = error instanceof Error ? error : { name: "", message: String(error) };
-  return message.includes(TIMEOUT) || message.includes("operation_timeout") || name === "OperationTimeout" || /timed out/i.test(message);
-};
+const isDeclined = (error: unknown) => (error as { name?: unknown } | null)?.name === DECLINED_ERROR;
+/** Asked `MAX_TRIES` times with no answer: stop asking on a timer, and say so. */
+const outOfTries = (context: PaymentContext) => context.tries + 1 >= MAX_TRIES;
 
 const chargeInput = (context: PaymentContext): ChargeInput => ({
   orderId: context.orderId,
@@ -65,7 +65,14 @@ export const paymentMachine = setup({
   validator: standardSchemaValidator(),
   actors: { chargeCard, refundCharge },
   actions: {
-    toOrder: (_message: { orderId: string; event: { type: "PAID"; chargeId: string } | { type: "FAIL"; reason: string } }) => {},
+    toOrder: (_message: {
+      orderId: string;
+      event: { type: "PAID"; chargeId: string } | { type: "FAIL"; reason: string } | { type: "payment.pending"; reason: string };
+    }) => {},
+  },
+  delays: {
+    /** 2 s, 4 s, 8 s… up to 5 minutes. */
+    backoff: ({ context }) => Math.min(RETRY_MS * 2 ** context.tries, RETRY_MAX_MS),
   },
   schemas: {
     input: std(Schema.Struct({ orderId: Schema.String })),
@@ -73,6 +80,7 @@ export const paymentMachine = setup({
     events: {
       "payment.charge": std(Schema.Struct({ orderId: Schema.String, amount: Schema.Number, card: Card, attempt: Schema.Number })),
       "payment.refund": std(Schema.Struct({ orderId: Schema.String })),
+      "payment.check": std(Schema.Struct({ orderId: Schema.String })),
       "outbox.failed": std(OutboxFailed),
     },
   },
@@ -101,16 +109,29 @@ export const paymentMachine = setup({
           return { target: "charged", context: { ...context, chargeId: event.output.chargeId } };
         },
         onError: ({ context, event, actions }, enq) => {
-          if (outcomeUnknown(event.error)) return { target: "retrying", context: { ...context, reason: reasonOf(event.error) } };
-          enq(actions.toOrder, { orderId: context.orderId, event: { type: "FAIL", reason: reasonOf(event.error) } });
-          return { target: "declined", context: { ...context, reason: reasonOf(event.error) } };
+          const reason = reasonOf(event.error);
+          if (isDeclined(event.error)) {
+            enq(actions.toOrder, { orderId: context.orderId, event: { type: "FAIL", reason } });
+            return { target: "declined", context: { ...context, reason } };
+          }
+          if (outOfTries(context)) {
+            enq(actions.toOrder, { orderId: context.orderId, event: { type: "payment.pending", reason } });
+            return { target: "unconfirmed", context: { ...context, reason } };
+          }
+          return { target: "retrying", context: { ...context, reason } };
         },
       },
     },
     retrying: {
-      description: `No answer from the provider: ask again in ${RETRY_MS / 1000}s, with the same idempotency key, until it answers`,
+      description: `No answer from the provider: ask again with the same idempotency key, after ${RETRY_MS / 1000}s, then twice as long each time`,
       after: {
-        [RETRY_MS]: ({ context }) => ({ target: "charging", context: { ...context, tries: context.tries + 1 } }),
+        backoff: ({ context }) => ({ target: "charging", context: { ...context, tries: context.tries + 1 } }),
+      },
+    },
+    unconfirmed: {
+      description: `No answer after ${MAX_TRIES} tries. The card may be charged: ask again (same key) when the Order says to, never decline`,
+      on: {
+        "payment.check": ({ context }) => ({ target: "charging", context: { ...context, tries: context.tries + 1 } }),
       },
     },
     declined: {

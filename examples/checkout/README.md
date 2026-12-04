@@ -17,7 +17,7 @@ pnpm test      # model-based tests against the real Durable Objects
 | `Payment/<id>` | order | [`payment.ts`](src/machines/payment.ts) | Takes `payment.charge` from the Order, invokes `chargeCard` (the payment provider) and answers `PAID` or `FAIL`. Takes `payment.refund` and invokes `refundCharge`. |
 
 - **Conditions:** `CHECKOUT` needs items in the cart, and `SUBMIT` needs a street and a 5-digit postcode. Each is an `if` in the transition, and the diagram shows it on the edge.
-- **Test cards:** `4242` goes through, `0002` is declined, and `0119` times out once. After a timeout the Payment waits 2 s in `retrying` (an `after` timer) and calls the provider again, up to 3 times.
+- **Test cards:** `4242` goes through, `0002` is declined, and `0119` times out once. Only a decline means "not charged". After a timeout or any other error the Payment waits in `retrying` (an `after` timer: 2 s, doubling up to 5 minutes) and asks again with the same idempotency key. After 8 tries it waits in `unconfirmed`, and the Order shows `unconfirmed` with a **Check again** button (`CHECK_AGAIN`).
 - **Retries:** a declined Order takes `RETRY` with another card, which sends a new `payment.charge`.
 - **Only the Payment says it's paid.** The page sends commands through the Worker (`POST /checkout/api/orders/<id>`), which looks up prices in the catalog and never sends `PAID` or `FAIL`. Everyone can watch every object over WebSocket.
 - **Every hop waits 700 ms** (`pace` in [`objects.ts`](src/worker/objects.ts)) so you can see messages travel.

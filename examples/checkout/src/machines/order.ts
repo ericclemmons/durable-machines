@@ -19,7 +19,8 @@ type OrderContext = typeof OrderContext.Type;
 /** Messages an Order sends its Payment. Delivered through the durable outbox. */
 export type ToPayment =
   | { type: "payment.charge"; orderId: string; amount: number; card: Card; attempt: number }
-  | { type: "payment.refund"; orderId: string };
+  | { type: "payment.refund"; orderId: string }
+  | { type: "payment.check"; orderId: string };
 
 export const totalOf = (items: ReadonlyArray<Item>) => items.reduce((sum, item) => sum + item.price, 0);
 
@@ -33,6 +34,8 @@ const isValidAddress = (address: Address) => address.street.trim().length > 0 &&
  * payment can be retried with another card or cancelled back to the cart, and
  * a confirmed order can still be refunded. A charge whose delivery failed is
  * declined, but if the Payment took it after all, its `PAID` still confirms the order.
+ * When the provider doesn't answer, the Payment keeps asking; after a while it says so
+ * (`payment.pending`), and the shopper can have it check again.
  */
 export const orderMachine = setup({
   validator: standardSchemaValidator(),
@@ -52,6 +55,8 @@ export const orderMachine = setup({
       RETRY: std(Schema.Struct({ card: Card })),
       CANCEL: std(Schema.Struct({})),
       REFUND: std(Schema.Struct({})),
+      CHECK_AGAIN: std(Schema.Struct({})),
+      "payment.pending": std(Schema.Struct({ reason: Schema.String })),
       "outbox.failed": std(OutboxFailed),
     },
   },
@@ -102,11 +107,25 @@ export const orderMachine = setup({
       on: {
         PAID: ({ context, event }) => ({ target: "confirmed", context: { ...context, chargeId: event.chargeId, notice: null } }),
         FAIL: ({ context, event }) => ({ target: "declined", context: { ...context, notice: event.reason } }),
+        "payment.pending": ({ context, event }) => ({ target: "unconfirmed", context: { ...context, notice: `No answer from the payment provider yet: ${event.reason}` } }),
         // The charge couldn't be delivered: treat it as declined, so the shopper can retry.
         "outbox.failed": ({ context, event }) =>
           event.eventType === "payment.charge"
             ? { target: "declined", context: { ...context, notice: `Couldn't reach the payment service: ${event.reason}` } }
             : { context: { ...context, notice: `Couldn't reach ${event.target}: ${event.reason}` } },
+      },
+    },
+    unconfirmed: {
+      description: "The card may be charged, but the provider hasn't said. Not declined: a new card could pay twice",
+      on: {
+        PAID: ({ context, event }) => ({ target: "confirmed", context: { ...context, chargeId: event.chargeId, notice: null } }),
+        FAIL: ({ context, event }) => ({ target: "declined", context: { ...context, notice: event.reason } }),
+        // Stay here: the Payment answers with PAID, FAIL or another `payment.pending`.
+        CHECK_AGAIN: ({ context, actions }, enq) => {
+          enq(actions.toPayment, { type: "payment.check", orderId: context.orderId });
+          return { context: { ...context, notice: "Asking the payment provider again" } };
+        },
+        "payment.pending": ({ context, event }) => ({ context: { ...context, notice: `No answer from the payment provider yet: ${event.reason}` } }),
       },
     },
     declined: {

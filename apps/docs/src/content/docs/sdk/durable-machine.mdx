@@ -96,31 +96,31 @@ readonly machine = new DurableMachine(this, buildMachine, {
 | Field | Default | What it does |
 | --- | --- | --- |
 | `run` | required | One attempt: `({ input, idempotencyKey, operationId, attempt, signal, hold }) => Effect \| Promise`. |
-| `idempotencyKey` | required | `(input, objectId) => string`. What the service sees: one piece of work, the same on every try. |
+| `idempotencyKey` | required | `(input, objectId, { epoch }) => string`. What the service sees: one piece of work, the same on every try. Put `epoch` in it: it changes on every `reset()`. |
 | `operationId` | `<idempotencyKey>:<input.try>` | `(input, key) => string`. One per try. |
 | `timeoutMs` | 5 minutes | Per attempt, not counting `hold`. A timeout fails the attempt with an `OperationTimeout` error. |
 | `retries` | `1` | Attempts per try, timeouts included. At 1, the machine sees every failure and retries as a transition. |
-| `retryable` | every error | `(error) => boolean`. Errors worth another attempt within the try. |
+| `retryable` | every error | `(error) => boolean`, with the error type `run` fails with. Errors worth another attempt within the try. |
 | `concurrency` | no limit | How many may run at once in this object (an Effect semaphore). |
 | `fallback` | none | `{ value, when? }`. On failure (when `when(error)` agrees), finish with the last result for the same idempotency key, else `value`. |
 
 ### Why two ids
 
-They answer different questions. The **idempotency key** names the work for the service, so it is the same on every try: a charge that went through but whose answer timed out is answered, not taken again. The **operation id** names one try for this object, so it changes with each try: a retry is a new operation, and the machine's `retrying → charging` stays a visible transition, while a restarted object reads its current try back instead of running it again. A stored result is final: the same operation id always returns it, so give every try its own (`input.try`).
+They answer different questions. The **idempotency key** names the work for the service, so it is the same on every try: a charge that went through but whose answer timed out is answered, not taken again. The **operation id** names one try for this object, so it changes with each try: a retry is a new operation, and the machine's `retrying → charging` stays a visible transition, while a restarted object reads its current try back instead of running it again. A stored result is final: the same operation id always returns it, so give every try its own (`input.try`). When a new try starts, the earlier tries' settled rows are deleted (default ids only), so a long run of retries doesn't pile them up.
 
-The checkout's `chargeCard` keys each charge by `chargeCard:<orderId>:<attempt>`: an order's next attempt may use another card, so it is a new charge. `refundCharge` keys by the charge it refunds, and counts its tries in context.
+The checkout's `chargeCard` keys each charge by `chargeCard:<orderId>:<epoch>:<attempt>`: an order's next attempt may use another card, so it is a new charge, and a reset Payment starts its attempts at 1 again, so the epoch keeps it from getting the provider's answer to the old attempt 1. `refundCharge` keys by the charge it refunds, and counts its tries in context.
 
 ### Timeouts and unknown outcomes
 
-A timeout doesn't mean the service did nothing. The Payment treats one (`provider_timeout`, `OperationTimeout`) as "we don't know yet": it goes to `retrying` and asks again with the same key, and never to `declined`, where the Order's next attempt would be a new charge.
+A timeout doesn't mean the service did nothing, and neither does a 5xx, a network error or a try whose attempts evictions used up (`DurableAttemptsExhaustedError`). The Payment declines only on the provider's definite answer (`CardDeclined`). Anything else is "we don't know yet": it goes to `retrying` and asks again with the same key, never to `declined`, where the Order's next attempt would be a new charge. It backs off (2 s, doubling, up to 5 minutes), and after 8 tries waits in `unconfirmed`, still with the same key, until the Order sends `payment.check`.
 
 - **Pass `signal` on** to every call `run` makes. It aborts when the attempt times out. A Promise `run` that ignores it keeps going after its timeout, outside its concurrency permit, and can overlap the next try (a provider may answer that with a 409). An Effect `run` is interrupted.
-- **Wait for the debugger clock with `hold`**, not `machine.hold`: the timeout stops while the hop is held, so a paused clock doesn't fail the call.
+- **Wait for the debugger clock with `hold`**, not `machine.hold`: the timeout stops while the hop is held and resumes with the time that was left, so a paused clock doesn't fail the call.
 - **Fallbacks are for reads.** Never give a charge or other effect a fallback: finishing with an old value would hide whether the effect happened.
 
 ### When the actor stops first
 
-If the machine leaves the state while the operation runs (a cancel, say), the operation still runs to the end in the scheduler: `durability` can't cancel one operation. Its effect then needs the domain's compensation, as any answer that comes too late. `reset()` purges every operation and last-known value. An eviction can cut an attempt off; it runs again (two extra attempts are kept for that), with the same idempotency key.
+If the machine leaves the state while the operation runs (a cancel, say), the operation still runs to the end in the scheduler: `durability` can't cancel one operation. Its effect then needs the domain's compensation, as any answer that comes too late. `reset()` purges every operation and last-known value, and starts a new `epoch`. An eviction can cut an attempt off; it runs again (two extra attempts are kept for that), with the same idempotency key.
 
 ## Changing a machine
 

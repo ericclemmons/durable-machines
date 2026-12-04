@@ -14,6 +14,7 @@ const PROVIDER_MS = 1_200;
 
 class CardDeclined extends Data.TaggedError("CardDeclined")<{ message: string }> {}
 class ProviderTimeout extends Data.TaggedError("ProviderTimeout")<{ message: string }> {}
+class ProviderUnavailable extends Data.TaggedError("ProviderUnavailable")<{ status: number; message: string }> {}
 
 /**
  * A stand-in for a payment provider's API, with its test cards. Like a real provider, it keeps
@@ -21,8 +22,10 @@ class ProviderTimeout extends Data.TaggedError("ProviderTimeout")<{ message: str
  */
 export const provider = {
   outcomes: new Map<string, Exit.Exit<string, CardDeclined>>(),
-  /** Tests: keys whose first answer never comes (the charge is taken, then the call hangs). */
-  hangOnce: new Set<string>(),
+  /** Tests: keys whose next answers never come, by how many (the charge is taken, then the call hangs). */
+  hang: new Map<string, number>(),
+  /** Tests: how many charge calls answer 503 before one gets through. */
+  unavailable: 0,
   /** Tests: how many refund calls fail before one goes through. */
   failRefunds: 0,
 
@@ -30,13 +33,19 @@ export const provider = {
   charge(idempotencyKey: string, card: Card) {
     const { outcomes } = provider;
     return Effect.gen(function* () {
+      if (provider.unavailable > 0) {
+        provider.unavailable--;
+        return yield* new ProviderUnavailable({ status: 503, message: "503 Service Unavailable" });
+      }
+      const hangs = provider.hang.get(idempotencyKey) ?? 0;
+      if (hangs > 0) provider.hang.set(idempotencyKey, hangs - 1);
       const known = outcomes.get(idempotencyKey);
-      if (known) return yield* known;
+      if (known) return yield* hangs > 0 ? Effect.never : known;
       yield* Effect.sleep(PROVIDER_MS);
       const outcome: Exit.Exit<string, CardDeclined> =
         card === "0002" ? Exit.fail(new CardDeclined({ message: "Card declined by the bank" })) : Exit.succeed(`ch_${crypto.randomUUID().slice(0, 8)}`);
       outcomes.set(idempotencyKey, outcome);
-      if (provider.hangOnce.delete(idempotencyKey)) return yield* Effect.never;
+      if (hangs > 0) return yield* Effect.never;
       // The flaky card is charged, but the answer is lost the first time. The retry gets the same charge.
       if (card === "0119") return yield* new ProviderTimeout({ message: `${TIMEOUT}: no answer in time` });
       return yield* outcome;
@@ -81,12 +90,13 @@ export class Payment extends DurableObject<Env> {
   readonly machine: DurableMachine<typeof paymentMachine> = new DurableMachine(this, paymentMachine, {
     input: (orderId) => ({ orderId }),
     operations: {
-      // A durable operation per try (`chargeCard:<orderId>:<attempt>:<try>`), so a restarted
+      // A durable operation per try (`chargeCard:<orderId>:<epoch>:<attempt>:<try>`), so a restarted
       // Payment reads its try's result back. The provider gets one key per attempt: the same on
       // every try, so a try that timed out after the money was taken isn't charged twice. An
       // attempt is a new charge, maybe with another card, so it gets its own key.
       chargeCard: {
-        idempotencyKey: (input, orderId) => `chargeCard:${orderId}:${input.attempt}`,
+        // `epoch` is new after a reset, which starts the attempts at 1 again.
+        idempotencyKey: (input, orderId, { epoch }) => `chargeCard:${orderId}:${epoch}:${input.attempt}`,
         // Not counting the clock: `hold` stops the timeout while the debugger holds the hop.
         timeoutMs: 5_000,
         run: ({ input, idempotencyKey, hold }) =>

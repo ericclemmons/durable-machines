@@ -156,7 +156,7 @@ export type DurableMachineOptions<TLogic extends AnyStateMachine> = Implementati
      * Invoked actors that run as `durability` operations: timeouts, retries, a result that is
      * read back after eviction, and an optional fallback. Keyed like `actors`. See `Operation`.
      */
-    operations?: { [K in keyof ActorsOf<TLogic>]?: Operation<InputFrom<ActorsOf<TLogic>[K]>, OutputFrom<ActorsOf<TLogic>[K]>> };
+    operations?: { [K in keyof ActorsOf<TLogic>]?: Operation<InputFrom<ActorsOf<TLogic>[K]>, OutputFrom<ActorsOf<TLogic>[K]>, any> };
   };
 
 /**

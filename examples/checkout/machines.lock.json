@@ -7,7 +7,8 @@
         "confirmed",
         "declined",
         "idle",
-        "payment"
+        "payment",
+        "unconfirmed"
       ]
     }
   },
@@ -20,7 +21,8 @@
         "idle",
         "refunded",
         "refunding",
-        "retrying"
+        "retrying",
+        "unconfirmed"
       ]
     }
   }
