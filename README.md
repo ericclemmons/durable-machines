@@ -53,7 +53,7 @@ Set `SITE_URL` (build variable) only if the docs move off `https://durable-machi
 
 ## Publish
 
-Publishing a GitHub release runs [`.github/workflows/publish.yml`](.github/workflows/publish.yml), which publishes `durable-machines` to npm with [trusted publishing](https://docs.npmjs.com/trusted-publishers) (OIDC). No npm token is stored. Bump `packages/durable-machines/package.json` first.
+Every push to `main` that changes `packages/durable-machines` publishes the next patch version to npm. [`.github/workflows/publish.yml`](.github/workflows/publish.yml) publishes with [trusted publishing](https://docs.npmjs.com/trusted-publishers) (OIDC), so no npm token is stored. It then commits the version, tags it and creates a GitHub release. For a minor or major release, set that version in `packages/durable-machines/package.json` and it's published as is.
 
 ## License
 
