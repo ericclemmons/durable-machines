@@ -50,6 +50,9 @@ const PRUNE_JOB = "xstate-prune-journal";
 const PARKED_FOR = 365 * 24 * 3600_000;
 const DAY = 24 * 3600_000;
 const INBOX_SIZE = 500;
+// While an invoked promise or callback runs, the wake job comes back this often. After an
+// eviction it starts the object again, and restoring restarts the child.
+const RESUME_MS = 10_000;
 const OVERLOAD_LIMIT = 8;
 
 /** A logical timer the adapter accepted, with the absolute deadline it accepted. */
@@ -837,7 +840,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
           this.#pending.push(this.#park({ token: id, to: `${delivery.binding}/${delivery.name}`, eventType: delivery.event.type }));
         }
       }
-      this.#armWake();
+      this.#armWake(checkpoint);
     });
     this.#journal.push(...this.#fresh.splice(0));
     const max = this.#options.journalSize ?? 120;
@@ -877,9 +880,16 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     this.#prints = new Map(actors.map((a) => [a.id, JSON.stringify(a)]));
   }
 
-  #armWake() {
+  #armWake(checkpoint: DurableCheckpoint) {
     let due: number | undefined;
     for (const { at } of this.#timers.values()) due = due === undefined ? at : Math.min(due, at);
+    if (invoking(checkpoint)) {
+      // Nothing else wakes an evicted object whose child was still running. Keep a wake
+      // already armed sooner, so saves don't keep pushing it back.
+      const resume = Date.now() + RESUME_MS;
+      const armed = this.#wakeAt !== undefined && this.#wakeAt <= resume ? this.#wakeAt : resume;
+      due = due === undefined ? armed : Math.min(due, armed);
+    }
     if (due === this.#wakeAt) return;
     this.#wakeAt = due;
     this.#pending.push(
@@ -981,6 +991,12 @@ type PersistedLike = {
   context?: Record<string, unknown>;
   children?: Record<string, { src?: string; snapshot?: PersistedLike }>;
 };
+
+/** Whether an invoked promise or callback is still running. Machine children are restored with their timers. */
+function invoking(checkpoint: DurableCheckpoint) {
+  const { children } = checkpoint.snapshot as unknown as PersistedLike;
+  return Object.values(children ?? {}).some(({ snapshot }) => snapshot?.status === "active" && snapshot.value === undefined);
+}
 
 /** The top-level context keys that differ, with their old and new values. A missing side means the key wasn't there. */
 function contextChanges(before: unknown, after: unknown): NonNullable<JournalEntry["changes"]> {

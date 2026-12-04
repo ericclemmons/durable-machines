@@ -1,0 +1,169 @@
+// The durable parts the model paths don't reach: crashes mid-flight, timers, retries,
+// repeated messages and deliveries that fail.
+import { abortAllDurableObjects, env, runInDurableObject } from "cloudflare:test";
+import { exports } from "cloudflare:workers";
+import { afterEach, describe, expect, it } from "vitest";
+import type { MachineView, SendResult } from "durable-machines/protocol";
+import type { Order, Payment } from "../src/worker/objects";
+import { viewOf } from "./driver";
+import { ADDRESS, MUG } from "./model";
+
+async function until(read: () => Promise<MachineView>, done: (view: MachineView) => boolean, ms = 20_000) {
+  const end = Date.now() + ms;
+  let view = await read();
+  while (!done(view) && Date.now() < end) {
+    await scheduler.wait(100);
+    view = await read();
+  }
+  return view;
+}
+
+const post = (orderId: string, body: unknown) =>
+  exports.default.fetch(`http://example.com/checkout/api/orders/${orderId}`, { method: "POST", body: JSON.stringify(body) }).then((r) => r.json<SendResult>());
+
+/** Add a mug, check out and pay with `card`. */
+async function checkout(orderId: string, card: string) {
+  await post(orderId, { type: "ADD_ITEM", sku: MUG.sku });
+  await post(orderId, { type: "CHECKOUT" });
+  return post(orderId, { type: "SUBMIT", address: ADDRESS, card });
+}
+
+/** Only the Order is read: nothing but its own alarms may wake the Payment. */
+const orderIn = (orderId: string, value: string, ms?: number) => until(() => viewOf(env.Order.getByName(orderId)), (v) => v.root.value === value, ms);
+const paymentIn = (orderId: string, value: string) => until(() => viewOf(payments.getByName(orderId)), (v) => v.root.value === value);
+
+type Receiver = { getByName(name: string): { send(event: unknown, envelope?: unknown): Promise<SendResult> } };
+
+const payments = env.Payment;
+const bindings = env as unknown as Record<string, unknown>;
+
+/**
+ * Swap the `Payment` binding the Order delivers through, as a network fault would.
+ * The objects share the test's `env`, so `afterEach` puts the real one back.
+ */
+function faultPayment(wrap: (real: Receiver) => Receiver) {
+  bindings.Payment = wrap(payments as unknown as Receiver);
+}
+afterEach(() => {
+  bindings.Payment = payments;
+});
+
+const setPace = async (orderId: string, order: number, payment: number) => {
+  await runInDurableObject(env.Order.getByName(orderId), (o: Order) => o.machine.setClock({ playing: true, pace: order }));
+  await runInDurableObject(payments.getByName(orderId), (p: Payment) => p.machine.setClock({ playing: true, pace: payment }));
+};
+
+describe("crashes", () => {
+  it("resumes a charge that was in flight when every object crashed", async () => {
+    await checkout("crash-charging", "4242");
+    expect((await paymentIn("crash-charging", "charging")).root.value).toBe("charging");
+    await abortAllDurableObjects();
+    // Before the fix, the Payment slept until something called it, and the Order waited in `payment` for good.
+    expect((await orderIn("crash-charging", "confirmed", 25_000)).root.value).toBe("confirmed");
+  });
+
+  it("fires a retry timer after every object crashed", async () => {
+    await checkout("crash-retrying", "0119");
+    expect((await paymentIn("crash-retrying", "retrying")).root.value).toBe("retrying");
+    await abortAllDurableObjects();
+    expect((await orderIn("crash-retrying", "confirmed")).root.value).toBe("confirmed");
+    const journal = (await viewOf(payments.getByName("crash-retrying"))).journal.map((e) => `${e.kind} ${e.event.type}`);
+    expect(journal).toContain("restored xstate.init");
+    expect(journal).toContain("transition xstate.after");
+  });
+
+  it("delivers an outbox message that was waiting when every object crashed", async () => {
+    // The Order's default pace keeps the charge in the outbox for 700 ms.
+    await checkout("crash-outbox", "4242");
+    expect((await viewOf(env.Order.getByName("crash-outbox"))).outbox).toHaveLength(1);
+    await abortAllDurableObjects();
+    expect((await orderIn("crash-outbox", "confirmed")).root.value).toBe("confirmed");
+  });
+});
+
+describe("messages", () => {
+  it("processes a repeated message once", async () => {
+    const order = env.Order.getByName("repeat");
+    const envelope = { messageId: "m-1", from: "Test/repeat" };
+    const add = { type: "ADD_ITEM", item: MUG } as const;
+    expect(await order.send(add, envelope)).toMatchObject({ ok: true, value: "cart" });
+    expect(await order.send(add, envelope)).toMatchObject({ ok: true, value: "cart", duplicate: true });
+    const view = await viewOf(order);
+    expect(view.root.context.items).toHaveLength(1);
+    expect(view.journal.at(-1)?.kind).toBe("duplicate");
+  });
+
+  it("declines the order when the Payment refuses the charge, and a retry goes through", async () => {
+    const orderId = "refused";
+    await post(orderId, { type: "ADD_ITEM", sku: MUG.sku });
+    faultPayment(() => ({ getByName: () => ({ send: async () => ({ ok: false, error: "closed for the day" }) }) }));
+    await post(orderId, { type: "CHECKOUT" });
+    await post(orderId, { type: "SUBMIT", address: ADDRESS, card: "4242" });
+    const declined = await orderIn(orderId, "declined");
+    expect(declined.root.context.notice).toBe(`Couldn't reach the payment service: Rejected by Payment/${orderId}: closed for the day`);
+    expect(declined.deadLetters).toBe(1);
+
+    bindings.Payment = payments;
+    await post(orderId, { type: "RETRY", card: "4242" });
+    expect((await orderIn(orderId, "confirmed")).root.value).toBe("confirmed");
+  });
+
+  it("retries a delivery that keeps failing, then declines the order", async () => {
+    const orderId = "unreachable";
+    await post(orderId, { type: "ADD_ITEM", sku: MUG.sku });
+    faultPayment(() => ({ getByName: () => ({ send: async () => Promise.reject(new Error("network down")) }) }));
+    await post(orderId, { type: "CHECKOUT" });
+    await post(orderId, { type: "SUBMIT", address: ADDRESS, card: "4242" });
+    const view = await orderIn(orderId, "declined", 30_000);
+    const kinds = view.journal.map((e) => e.kind);
+    // Lifecycle tries 5 times; each failure is journaled before the message is given up.
+    expect(kinds.filter((k) => k === "retrying")).toHaveLength(5);
+    expect(kinds).toContain("dead-letter");
+    expect(view.root.context.notice).toMatch(/^Couldn't reach the payment service: Gave up: network down/);
+  });
+
+  /** The Payment gets every charge, but each answer to the Order's outbox is lost after `ms`, so the outbox gives up. */
+  const answersLost =
+    (ms: number) =>
+    (real: Receiver): Receiver => ({
+      getByName: (name) => ({
+        send: async (event, envelope) => {
+          await real.getByName(name).send(event, envelope);
+          await scheduler.wait(ms);
+          throw new Error("connection reset");
+        },
+      }),
+    });
+
+  it("confirms a declined order when the Payment took the charge after all", async () => {
+    // The outbox gives up within 4 s; the Payment's 5 s pace makes its answer come later.
+    const orderId = "lost-answer";
+    await setPace(orderId, 0, 5_000);
+    await post(orderId, { type: "ADD_ITEM", sku: MUG.sku });
+    faultPayment(answersLost(0));
+    await post(orderId, { type: "CHECKOUT" });
+    await post(orderId, { type: "SUBMIT", address: ADDRESS, card: "4242" });
+    expect((await orderIn(orderId, "declined")).deadLetters).toBe(1);
+    // Before the fix, the Order ignored this PAID: the money was taken and the order stayed declined.
+    const view = await orderIn(orderId, "confirmed", 30_000);
+    expect(view.root.value).toBe("confirmed");
+    expect(view.journal.map((e) => `${e.kind} ${e.event.type} ${JSON.stringify(e.from)}`)).toContain('transition PAID "declined"');
+    expect((await viewOf(payments.getByName(orderId))).root.value).toBe("charged");
+  });
+
+  it("keeps a paid order confirmed when the failure for its charge arrives late", async () => {
+    // The Payment answers in about 1 s; each lost answer takes 1.5 s, so the outbox gives up after it.
+    const orderId = "late-failure";
+    await setPace(orderId, 0, 0);
+    await post(orderId, { type: "ADD_ITEM", sku: MUG.sku });
+    faultPayment(answersLost(1_500));
+    await post(orderId, { type: "CHECKOUT" });
+    await post(orderId, { type: "SUBMIT", address: ADDRESS, card: "4242" });
+    expect((await orderIn(orderId, "confirmed")).root.value).toBe("confirmed");
+    const settled = await until(() => viewOf(env.Order.getByName(orderId)), (v) => v.deadLetters > 0, 30_000);
+    expect(settled.deadLetters).toBe(1);
+    // Before the fix, the late failure moved the paid order to `declined`.
+    expect(settled.root.value).toBe("confirmed");
+    expect(settled.root.context.notice).toMatch(/^Couldn't reach Payment\/late-failure: Gave up: connection reset/);
+  });
+});

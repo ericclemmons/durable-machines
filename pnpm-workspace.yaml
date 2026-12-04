@@ -7,3 +7,8 @@ allowBuilds:
   esbuild: true
   workerd: true
   core-js-pure: false
+
+# @xstate/test lists vitest ^3 || ^4 as an optional peer; the tests only use @xstate/test/paths, which runs on vitest 5.
+peerDependencyRules:
+  allowedVersions:
+    "@xstate/test>vitest": "5"

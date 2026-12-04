@@ -11,7 +11,7 @@
     "noEmit": true,
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,
-    "types": ["vite/client"]
+    "types": ["vite/client", "@cloudflare/vitest-plugin/types"]
   },
-  "include": ["src", "../../apps/site/.cloudflare/types"]
+  "include": ["src", "test", "vitest.config.ts", "../../apps/site/.cloudflare/types"]
 }
