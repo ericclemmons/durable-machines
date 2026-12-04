@@ -50,6 +50,8 @@ const PARKED_FOR = 365 * DAY_MS;
 // Attempts before an outbox message is given up, and the backoff between them.
 const DELIVERY_ATTEMPTS = 5;
 const RETRY_BASE_MS = 250;
+/** Outbox rows one `deliver` run takes; the alarm comes back for the rest. */
+const DELIVERY_BATCH = 50;
 const RETRY_MAX_MS = 10_000;
 const INBOX_SIZE = 500;
 // While an invoked promise or callback runs, the wake job comes back this often. After an
@@ -209,6 +211,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   #wakeAt: number | undefined;
   #deliverAt: number | undefined;
   #expireAt: number | undefined;
+  /** Outbox rows a `deliver` run is working on now. */
+  readonly #inFlight = new Set<string>();
   /** Outbox rows the next save deletes, with the turn that gave them up. */
   #dropped = new Set<string>();
   readonly #ctx: DurableObjectState;
@@ -340,6 +344,10 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   #moveLifecycleJobs() {
     const { sql } = this.#ctx.storage;
     if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cf_agents_jobs'").toArray().length) return;
+    const [others] = sql.exec<{ n: number }>("SELECT count(*) AS n FROM cf_agents_jobs WHERE capability != 'xstate'").toArray();
+    if (others?.n) {
+      console.warn(`DurableMachine: ${others.n} Lifecycle jobs of other capabilities are waiting in cf_agents_jobs. They won't run: durability owns this object's alarm.`);
+    }
     const jobs = sql.exec<{ id: string; fn: string; time: number; payload: string | null }>("SELECT id, fn, time, payload FROM cf_agents_jobs WHERE capability = 'xstate'").toArray();
     if (!jobs.length) return;
     this.#ctx.storage.transactionSync(() => {
@@ -354,8 +362,17 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
 
   /** Add another Lifecycle capability to the object. Call it before the object starts. */
   use(capability: DurableObjectCapability): this {
+    // Lifecycle jobs need Lifecycle's alarm, which this machine doesn't let it install.
+    if ("onJob" in capability && typeof capability.onJob === "function") {
+      throw new Error("DurableMachine owns the object's alarm through durability, so Lifecycle jobs never run. Schedule with a durability helper ({ context: ctx }) instead of onJob.");
+    }
     this.#host.use(capability);
     return this;
+  }
+
+  /** Tests run a `deliver` pass directly with this, to make two of them overlap. */
+  [Symbol.for("durable-machines.deliverDue")](): Promise<void> {
+    return this.#deliverDue();
   }
 
   /** Start the object. Every method here calls it; RPC calls bypass `fetch`, so this is how the object wakes. */
@@ -667,23 +684,57 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     await this.#drain();
   }
 
-  /** The `deliver` alarm: try every outbox row that is due, then set the alarm for the next one. */
+  /**
+   * The `deliver` alarm: try the outbox rows that are due, then set the alarm for the next one.
+   * Runs can overlap (the scheduler retries a run that timed out while it still goes on), so a
+   * row already being delivered is skipped, and each outcome checks the row is still there.
+   */
   async #deliverDue() {
     await this.start();
     await this.lifecycle.ready();
-    const due = this.#rows("WHERE due <= ?", "", Date.now());
+    const due = this.#rows("WHERE due <= ?", `LIMIT ${DELIVERY_BATCH}`, Date.now()).filter((row) => !this.#inFlight.has(row.id));
     await Promise.all(
-      due.map((row) =>
-        this.#deliverOne(row).catch(async (error: unknown) => {
-          // The machine failed handling the outcome. Try again later, not in a tight loop.
-          console.error("DurableMachine: delivery failed", row.id, error);
-          this.#ctx.storage.sql.exec(`UPDATE ${OUTBOX_TABLE} SET due = ? WHERE id = ?`, Date.now() + RETRY_MAX_MS, row.id);
-        }),
-      ),
+      due.map(async (row) => {
+        this.#inFlight.add(row.id);
+        try {
+          await this.#deliverOne(row);
+        } catch (error) {
+          await this.#poisoned(row, error);
+        } finally {
+          this.#inFlight.delete(row.id);
+        }
+      }),
     );
+    // Rows past the batch are due now: the alarm comes straight back for them.
     const [next] = this.#rows("", "LIMIT 1");
     this.#deliverAt = next?.due;
     if (next) await this.#alarms.deliver(next.due);
+  }
+
+  /**
+   * The machine threw handling a delivery's outcome. Try again later, not in a tight loop, and
+   * drop the row once that happened `DELIVERY_ATTEMPTS` times, so one bad message can't loop forever.
+   */
+  async #poisoned({ id }: OutboxRow, error: unknown) {
+    await this.#exclusive(async () => {
+      const [row] = this.#rows("WHERE id = ?", "", id);
+      if (!row) return;
+      const { sql } = this.#ctx.storage;
+      if (row.attempts + 1 >= DELIVERY_ATTEMPTS) {
+        console.error(`DurableMachine: dropped outbox message ${id} after ${DELIVERY_ATTEMPTS} failed attempts to handle its outcome`, error);
+        sql.exec(`DELETE FROM ${OUTBOX_TABLE} WHERE id = ?`, id);
+        this.#commit(id);
+        return;
+      }
+      console.error("DurableMachine: delivery failed", id, error);
+      sql.exec(`UPDATE ${OUTBOX_TABLE} SET due = ?, attempts = ? WHERE id = ?`, Date.now() + RETRY_MAX_MS, row.attempts + 1, id);
+    });
+  }
+
+  /** The row as it is now, or undefined if it left the outbox (delivered or given up by an overlapping run). */
+  #row(id: string): OutboxRow | undefined {
+    const [row] = this.#rows("WHERE id = ?", "", id);
+    return row;
   }
 
   /**
@@ -691,7 +742,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
    * (in `callDurableObject`), backoff on failures, and a longer one, off the retry budget, when the
    * receiver is overloaded. A row leaves the outbox when it is delivered or given up.
    */
-  async #deliverOne({ id, delivery, attempts, overloads }: OutboxRow) {
+  async #deliverOne({ id, delivery }: OutboxRow) {
     const { binding, name, event, envelope } = delivery;
     const target = `${binding}/${name}`;
     const namespace = this.#env[binding];
@@ -722,28 +773,36 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     const error = exit.cause.reasons.find((r) => r._tag === "Fail")?.error;
     if (error?.kind === "overloaded") {
       // Retrying an overloaded object makes it worse: back off, off the retry budget.
-      const count = overloads + 1;
-      if (count > OVERLOAD_LIMIT) return this.#deadLetter(delivery, `${target} stayed overloaded`, id);
-      const delay = Math.round(Math.min(60_000, 1_000 * 2 ** count) * (0.5 + Math.random() / 2));
-      await this.#exclusive(async () => {
+      const giveUp = await this.#exclusive(async () => {
+        const row = this.#row(id);
+        if (!row) return false;
+        const count = row.overloads + 1;
+        if (count > OVERLOAD_LIMIT) return true;
+        const delay = Math.round(Math.min(60_000, 1_000 * 2 ** count) * (0.5 + Math.random() / 2));
         sql.exec(`UPDATE ${OUTBOX_TABLE} SET due = ?, overloads = ? WHERE id = ?`, Date.now() + delay, count, id);
         this.#record({ kind: "retrying", actor, event, from: null, to: null, source: this.#self, target, ...traced, detail: `Overloaded; retry in ${Math.round(delay)} ms` });
         await this.#save();
         this.#commit();
+        return false;
       });
+      if (giveUp) await this.#deadLetter(delivery, `${target} stayed overloaded`, id);
       return;
     }
     const message = error?.message ?? "Delivery failed";
-    const attempt = attempts + 1;
-    // Whole milliseconds: alarm times are integers.
-    const delay = Math.round(Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (attempt - 1)) * (0.5 + Math.random() / 2));
-    await this.#exclusive(async () => {
+    // Counted from the row as it is now, not as this run read it: another run may have tried too.
+    const giveUp = await this.#exclusive(async () => {
+      const row = this.#row(id);
+      if (!row) return false;
+      const attempt = row.attempts + 1;
+      // Whole milliseconds: alarm times are integers.
+      const delay = Math.round(Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (attempt - 1)) * (0.5 + Math.random() / 2));
       sql.exec(`UPDATE ${OUTBOX_TABLE} SET due = ?, attempts = ? WHERE id = ?`, Date.now() + delay, attempt, id);
       this.#record({ kind: "retrying", actor, event, from: null, to: null, source: this.#self, target, ...traced, detail: message });
       await this.#save();
       this.#commit();
+      return attempt >= DELIVERY_ATTEMPTS;
     });
-    if (attempt >= DELIVERY_ATTEMPTS) await this.#deadLetter(delivery, `Gave up: ${message}`, id);
+    if (giveUp) await this.#deadLetter(delivery, `Gave up: ${message}`, id);
   }
 
   /** Journal the failure, then hand it to the machine so the domain can compensate. */
@@ -752,6 +811,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     // The failure, and whatever the machine does about it, stay in the message's trace.
     await this.#exclusive(() =>
       this.#inTrace(envelope.traceId ?? envelope.messageId, undefined, async () => {
+        // Delivered, or given up, by an overlapping run in the meantime: nothing to report.
+        if (rowId && (!this.#row(rowId) || this.#dropped.has(rowId))) return;
         this.#deadLetters++;
         this.#record({ kind: "dead-letter", actor: this.#logic.id, event, from: null, to: null, source: this.#self, target, messageId: envelope.messageId, detail: reason });
         // The row leaves the outbox in the same transaction as the turn that handles its failure.
