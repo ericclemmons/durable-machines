@@ -222,6 +222,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
   #wakeAt: number | undefined;
   #deliverAt: number | undefined;
   #expireAt: number | undefined;
+  readonly #operations: MachineOperations | undefined;
   /** Set when `deleteWhenDone` deleted this object; it rejects everything until `reset()`. */
   #deletedAt: number | undefined;
   /** Outbox rows a `deliver` run is working on now. */
@@ -283,7 +284,8 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
     if (options.input && options.createdBy) throw new Error("Pass either input or createdBy, not both");
     const { env, ctx } = host as unknown as { env: Record<string, unknown>; ctx: DurableObjectState };
     const specs = options.operations as Record<string, AnyOperation> | undefined;
-    const operations = specs && Object.keys(specs).length ? new MachineOperations(ctx, specs, () => this.lifecycle.name) : undefined;
+    const operations = specs && Object.keys(specs).length ? new MachineOperations(ctx, specs, () => this.lifecycle.name, (to, eventType) => this.hold(to, eventType)) : undefined;
+    this.#operations = operations;
     const { actions, guards, delays } = options as { actions?: unknown; guards?: unknown; delays?: unknown };
     const actors = operations || options.actors ? { ...options.actors, ...operations?.actors() } : undefined;
     this.#options = options;
@@ -654,6 +656,7 @@ export class DurableMachine<TLogic extends AnyStateMachine> extends LifecycleCap
       kv.delete(DELETED_KEY);
       this.#deletedAt = undefined;
       await this.#log.clear();
+      await this.#operations?.reset();
       this.#wakeAt = undefined;
       // A finished machine set `expire`. A new run sets it again when it is done.
       await this.#alarms.expire.cancel();

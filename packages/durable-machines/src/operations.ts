@@ -12,53 +12,93 @@ export type OperationCall<TInput> = {
   idempotencyKey: string;
   /** This try's durable operation id. A new try gets a new one; a restart reads the same one back. */
   operationId: string;
-  /** Attempt within this try, from 1, when `retries` is above 1. Never a "first run" gate. */
+  /** Attempt within this try, from 1. Retry and logging context; never a "first run" gate. */
   attempt: number;
-  /** Aborts when the attempt times out. */
+  /**
+   * Aborts when the attempt times out or the object stops. Pass it to every call `run` makes
+   * (`fetch(url, { signal })`): a Promise `run` that ignores it keeps going after its timeout,
+   * outside its concurrency permit, and can overlap the next try (a provider may answer 409).
+   */
   signal: AbortSignal;
+  /**
+   * Wait for the debugger clock (`machine.hold`). The attempt's timeout doesn't run while it
+   * waits, so a paused clock doesn't fail the call.
+   */
+  hold: (to: string, eventType: string) => Promise<void>;
 };
 
 /**
  * An invoked actor that runs as a `durability` operation, so its result survives eviction.
  *
  * Two ids, on purpose:
- * - `idempotencyKey` names the work for the service (`<service>:<objectId>` by default). It
- *   stays the same across tries, so a charge that went through but timed out isn't taken twice.
- * - `operationId` names one try for this object (`<idempotencyKey>:<try>` by default, where
- *   `try` is `input.try`). Each try is a new operation, so the machine owns retries and shows them
- *   as transitions, and a restarted child reads its try's result back instead of running again.
+ * - `idempotencyKey` names the work for the service. It stays the same across tries, so a
+ *   charge that went through but timed out isn't taken twice. It is required: only the caller
+ *   knows what one piece of work is (one charge attempt, one refund of one charge).
+ * - `operationId` names one try for this object (`<idempotencyKey>:<input.try ?? 0>` by
+ *   default). Each try is a new operation, so the machine owns retries and shows them as
+ *   transitions, and a restarted child reads its try's result back instead of running again.
+ *   A stored result is final: invoking the same id again returns it.
  */
-export type Operation<TInput, TOutput> = {
+export type Operation<TInput, TOutput, TError = unknown> = {
   /** One attempt. Return an Effect (preferred) or a Promise. */
-  run: (call: OperationCall<TInput>) => Effect.Effect<TOutput, unknown> | Promise<TOutput>;
-  /** Defaults to `<name>:<objectId>`. */
-  idempotencyKey?: (input: TInput, objectId: string) => string;
+  run: (call: OperationCall<TInput>) => Effect.Effect<TOutput, TError> | Promise<TOutput>;
+  idempotencyKey: (input: TInput, objectId: string) => string;
   /** Defaults to `<idempotencyKey>:<input.try ?? 0>`. */
   operationId?: (input: TInput, idempotencyKey: string) => string;
-  /** Milliseconds before an attempt is aborted and counts as failed. Defaults to 5 minutes. */
+  /**
+   * Milliseconds an attempt may take, not counting `hold`. Past it, the attempt is aborted and
+   * fails with an `OperationTimeout` error. Defaults to 5 minutes.
+   */
   timeoutMs?: number;
   /**
-   * Attempts per try when `run` fails or times out. Defaults to 1: the machine decides whether to
-   * try again, and shows it. Two more attempts are kept for attempts an eviction cut off, which
-   * count too: a restarted object runs the try again (with the same idempotency key).
+   * Attempts per try, timeouts included. Defaults to 1: the machine sees every failure and
+   * decides, as a transition. Two more attempts are kept for attempts an eviction cut off: a
+   * restarted object runs the try again, with the same idempotency key.
    */
   retries?: number;
-  /** How many of these may run at once in this object (an Effect semaphore). Defaults to no limit. */
+  /** Errors worth another attempt within the try (when `retries` > 1). Defaults to all. */
+  retryable?: (error: TError) => boolean;
+  /**
+   * How many of these may run at once in this object (an Effect semaphore). The permit is taken
+   * before the attempt's timeout starts, and returned when the attempt ends; a Promise `run`
+   * that ignores `signal` can outlive it.
+   */
   concurrency?: number;
   /**
-   * When a try fails, finish with the last result this object got instead, or with `value` if
-   * there is none. Without it, a failure is the actor's error.
+   * For reads only, never for effects such as a charge: when a try fails (and `when` agrees),
+   * finish with the last result for the same idempotency key, else with `value`.
    */
-  fallback?: { value: TOutput };
+  fallback?: { value: TOutput; when?: (error: { name: string; message: string }) => boolean };
 };
 
-export type AnyOperation = Operation<any, any>;
+export type AnyOperation = Operation<any, any, any>;
+
+/** The failure of an attempt that ran past `timeoutMs`. Its outcome at the service is unknown. */
+export class OperationTimeoutError extends NonRetryableError {
+  constructor(operationId: string, ms: number) {
+    super(`operation_timeout: ${operationId} took longer than ${ms} ms`);
+    this.name = "OperationTimeout";
+  }
+}
+
+/** Ends a try: the machine handles it. Keeps the error's `_tag` (or name) for `getResult`. */
+class Terminal extends NonRetryableError {
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error));
+    const tag = (error as { _tag?: unknown; name?: unknown } | null)?._tag ?? (error as { name?: unknown } | null)?.name;
+    this.name = typeof tag === "string" ? tag : "Error";
+  }
+}
 
 const LAST_PREFIX = "xstate:last:";
 /** Attempts kept, on top of `retries`, for attempts an eviction cut off. */
 const INTERRUPTED_ATTEMPTS = 2;
+const DEFAULT_TIMEOUT_MS = 5 * 60_000;
+/** The scheduler's own limit: far past `timeoutMs`, so a held (paused) attempt isn't cut off. */
+const SCHEDULER_TIMEOUT_MS = 60 * 60_000;
 
 type Result = Awaited<ReturnType<DurableOperation<(call: DurableCall<unknown>) => unknown>["getResult"]>>;
+type Hold = (operation: string, eventType: string) => Promise<void>;
 
 /** The operations of one machine, on the scheduler its alarms use. */
 export class MachineOperations {
@@ -66,12 +106,14 @@ export class MachineOperations {
   readonly #ctx: DurableObjectState;
   readonly #specs: Record<string, AnyOperation>;
   readonly #objectId: () => string;
+  readonly #hold: Hold;
   readonly #limits = new Map<string, Semaphore.Semaphore>();
 
-  constructor(ctx: DurableObjectState, specs: Record<string, AnyOperation>, objectId: () => string) {
+  constructor(ctx: DurableObjectState, specs: Record<string, AnyOperation>, objectId: () => string, hold: Hold) {
     this.#ctx = ctx;
     this.#specs = specs;
     this.#objectId = objectId;
+    this.#hold = hold;
     for (const [name, { concurrency }] of Object.entries(specs)) {
       if (concurrency !== undefined) this.#limits.set(name, Semaphore.makeUnsafe(concurrency));
     }
@@ -80,12 +122,9 @@ export class MachineOperations {
       context: ctx,
       channel: "durable-machines",
       handlers,
-      methods: Object.fromEntries(
-        Object.entries(specs).map(([name, { timeoutMs, retries = 1 }]) => [
-          name,
-          { ...(timeoutMs === undefined ? {} : { attemptTimeoutMs: timeoutMs }), retries: { maxAttempts: retries + INTERRUPTED_ATTEMPTS } },
-        ]),
-      ),
+      // Timeouts are `#attempt`'s, so they count against `retries` and the machine sees them.
+      attemptTimeoutMs: SCHEDULER_TIMEOUT_MS,
+      methods: Object.fromEntries(Object.entries(specs).map(([name, { retries = 1 }]) => [name, { retries: { maxAttempts: retries + INTERRUPTED_ATTEMPTS } }])),
     });
   }
 
@@ -94,50 +133,90 @@ export class MachineOperations {
     return Object.fromEntries(Object.keys(this.#specs).map((name) => [name, createAsyncLogic({ run: ({ input, signal }) => this.#invoke(name, input, signal) })]));
   }
 
+  /** For `reset()`: forget every operation and last-known value. */
+  async reset() {
+    await this.#durability.purgeBefore(Date.now() + 1);
+    const { kv } = this.#ctx.storage;
+    for (const [key] of kv.list({ prefix: LAST_PREFIX })) kv.delete(key);
+  }
+
   #ids(name: string, input: unknown) {
     const spec = this.#specs[name]!;
-    const idempotencyKey = spec.idempotencyKey?.(input, this.#objectId()) ?? `${name}:${this.#objectId()}`;
+    const idempotencyKey = spec.idempotencyKey(input, this.#objectId());
     const tried = (input as { try?: unknown } | null)?.try;
     const operationId = spec.operationId?.(input, idempotencyKey) ?? `${idempotencyKey}:${typeof tried === "number" ? tried : 0}`;
     return { idempotencyKey, operationId };
   }
 
-  /** The durable handler: one attempt of `run`, inside the object's limit for it. */
+  /**
+   * The durable handler: one attempt of `run`. It takes the object's permit for the operation
+   * first, then runs with its own timeout, which stops while the attempt holds for the clock.
+   */
   async #attempt(name: string, { payload, attempt, signal }: DurableCall<unknown>) {
     const spec = this.#specs[name]!;
     const { idempotencyKey, operationId } = this.#ids(name, payload);
+    const ms = spec.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const controller = new AbortController();
+    const stop = () => controller.abort(signal.reason);
+    signal.addEventListener("abort", stop);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const start = () => {
+      timer = setTimeout(() => controller.abort(new OperationTimeoutError(operationId, ms)), ms);
+    };
+    const pause = () => timer && clearTimeout(timer);
+    const hold = async (to: string, eventType: string) => {
+      pause();
+      try {
+        await this.#hold(to, eventType);
+      } finally {
+        start();
+      }
+    };
     const run = Effect.suspend(() => {
-      const result = spec.run({ input: payload, idempotencyKey, operationId, attempt, signal });
+      start();
+      const result = spec.run({ input: payload, idempotencyKey, operationId, attempt, signal: controller.signal, hold });
       return Effect.isEffect(result) ? result : Effect.tryPromise({ try: () => result, catch: (error) => error });
     });
     const limit = this.#limits.get(name);
     try {
-      return await Effect.runPromise(limit ? Semaphore.withPermits(limit, 1)(run) : run, { signal });
+      return await Effect.runPromise(limit ? Semaphore.withPermits(limit, 1)(run) : run, { signal: controller.signal });
     } catch (error) {
+      const reason: unknown = controller.signal.reason;
+      // A timeout counts against `retries` like any failure; the last one is the machine's.
+      if (reason instanceof OperationTimeoutError) throw attempt >= (spec.retries ?? 1) ? reason : new Error(reason.message);
+      // The object stopped: let the scheduler run the try again (a spare attempt).
+      if (signal.aborted) throw error;
+      const retryable = spec.retryable?.(error) ?? true;
       // Out of `retries`: the failure is the machine's to handle now, not the scheduler's.
-      if (attempt >= (spec.retries ?? 1)) throw new NonRetryableError(error instanceof Error ? error.message : String(error));
+      if (!retryable || attempt >= (spec.retries ?? 1)) throw new Terminal(error);
       throw error;
+    } finally {
+      pause();
+      signal.removeEventListener("abort", stop);
     }
   }
 
   /**
    * Register this try (a no-op when it is already registered, as after a restart), then wait
-   * for its result. The operation keeps running in the scheduler if the object is evicted.
+   * for its result. If the machine stops the actor first (it left the state), the operation
+   * still runs to the end in the scheduler: durability can't cancel one operation. Its effect
+   * then needs the domain's compensation, as any effect whose answer comes too late.
    */
   async #invoke(name: string, input: unknown, signal: AbortSignal) {
-    const { operationId } = this.#ids(name, input);
+    const { idempotencyKey, operationId } = this.#ids(name, input);
     const operation = this.#durability[name] as DurableOperation<(call: DurableCall<unknown>) => unknown>;
     await operation({ id: operationId, payload: input });
     const result = await this.#settled(operation, operationId, signal);
     const kv = this.#ctx.storage.kv;
+    const lastKey = `${LAST_PREFIX}${name}:${idempotencyKey}`;
     if (result.status === "completed") {
-      kv.put(LAST_PREFIX + name, result.result);
+      if (this.#specs[name]!.fallback) kv.put(lastKey, result.result);
       return result.result;
     }
     if (result.status !== "failed") throw new Error(`${operationId}: ${result.status}`);
     const fallback = this.#specs[name]!.fallback;
-    if (fallback) {
-      const last = kv.get(LAST_PREFIX + name);
+    if (fallback && (fallback.when?.(result.error) ?? true)) {
+      const last = kv.get(lastKey);
       console.warn(`DurableMachine: ${operationId} failed (${result.error.message}); using the ${last === undefined ? "default" : "last known"} value`);
       return last === undefined ? fallback.value : last;
     }

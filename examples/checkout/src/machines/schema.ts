@@ -33,7 +33,5 @@ export const OutboxFailed = Schema.Struct({
 
 /** What the payment provider's errors say. A timeout is worth retrying; a decline isn't. */
 export const TIMEOUT = "provider_timeout";
-/** How many times the Payment calls the provider for one charge before it gives up. */
-export const MAX_TRIES = 3;
 /** How long the Payment waits before it calls the provider again. */
 export const RETRY_MS = 2_000;

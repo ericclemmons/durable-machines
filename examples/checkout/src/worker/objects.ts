@@ -21,7 +21,12 @@ class ProviderTimeout extends Data.TaggedError("ProviderTimeout")<{ message: str
  */
 export const provider = {
   outcomes: new Map<string, Exit.Exit<string, CardDeclined>>(),
+  /** Tests: keys whose first answer never comes (the charge is taken, then the call hangs). */
+  hangOnce: new Set<string>(),
+  /** Tests: how many refund calls fail before one goes through. */
+  failRefunds: 0,
 
+  /** Effects are interrupted when the attempt's `signal` aborts, so a timed-out call stops here. */
   charge(idempotencyKey: string, card: Card) {
     const { outcomes } = provider;
     return Effect.gen(function* () {
@@ -31,13 +36,22 @@ export const provider = {
       const outcome: Exit.Exit<string, CardDeclined> =
         card === "0002" ? Exit.fail(new CardDeclined({ message: "Card declined by the bank" })) : Exit.succeed(`ch_${crypto.randomUUID().slice(0, 8)}`);
       outcomes.set(idempotencyKey, outcome);
+      if (provider.hangOnce.delete(idempotencyKey)) return yield* Effect.never;
       // The flaky card is charged, but the answer is lost the first time. The retry gets the same charge.
       if (card === "0119") return yield* new ProviderTimeout({ message: `${TIMEOUT}: no answer in time` });
       return yield* outcome;
     });
   },
 
-  refund: () => Effect.as(Effect.sleep(PROVIDER_MS), `re_${crypto.randomUUID().slice(0, 8)}`),
+  refund: () =>
+    Effect.gen(function* () {
+      yield* Effect.sleep(PROVIDER_MS);
+      if (provider.failRefunds > 0) {
+        provider.failRefunds--;
+        return yield* Effect.fail(new Error("Refund service unavailable"));
+      }
+      return `re_${crypto.randomUUID().slice(0, 8)}`;
+    }),
 };
 
 /** One per checkout. Visitors only watch it over WebSocket; commands go through the Worker. */
@@ -73,16 +87,20 @@ export class Payment extends DurableObject<Env> {
       // attempt is a new charge, maybe with another card, so it gets its own key.
       chargeCard: {
         idempotencyKey: (input, orderId) => `chargeCard:${orderId}:${input.attempt}`,
-        timeoutMs: 30_000,
-        run: ({ input, idempotencyKey }) =>
-          Effect.promise(() => this.machine.hold("provider", "charge card")).pipe(
+        // Not counting the clock: `hold` stops the timeout while the debugger holds the hop.
+        timeoutMs: 5_000,
+        run: ({ input, idempotencyKey, hold }) =>
+          Effect.promise(() => hold("provider", "charge card")).pipe(
             Effect.andThen(provider.charge(idempotencyKey, input.card)),
             Effect.map((chargeId) => ({ chargeId })),
           ),
       },
+      // One refund per charge: every try of it (`input.try`) uses the same key.
       refundCharge: {
-        run: () =>
-          Effect.promise(() => this.machine.hold("provider", "refund")).pipe(
+        idempotencyKey: (input) => `refundCharge:${input.chargeId}`,
+        timeoutMs: 5_000,
+        run: ({ hold }) =>
+          Effect.promise(() => hold("provider", "refund")).pipe(
             Effect.andThen(provider.refund()),
             Effect.map((refundId) => ({ refundId })),
           ),
