@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- `operations`: an invoked actor can run as a `durability` operation, with a per-attempt timeout, its result read back after eviction, and an optional `fallback` (the last result, then a default). Each try is its own operation (`<idempotencyKey>:<try>`); the idempotency key the service sees (`<name>:<objectId>` by default) stays the same across tries. `run` may return an Effect.
+- The checkout's `chargeCard` and `refundCharge` are operations. The pretend provider honours idempotency keys, so card `0119`'s lost first answer no longer means a second charge.
+
 ## 0.4.0
 
 - `deleteWhenDone` (`true` for 30 days, or `{ afterMs }`): once the root machine has been in a final state that long, an `expire` alarm runs `deleteAlarm()` and `deleteAll()` (any compatibility date) and leaves a tombstone key. The object then rejects every message, so senders get `outbox.failed`, and runs no alarms; `reset()` starts it again. It waits while outbox messages are still going out. Off by default.

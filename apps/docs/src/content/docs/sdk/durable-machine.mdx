@@ -52,6 +52,7 @@ Use them for anything that touches the outside world. A machine declares an acti
 | `journal` | `{ maxAgeMs: 30 days }` | The [journal](/sdk/journal/)'s retention, and `cold` storage for entries past it, such as `r2JournalStorage(env.JOURNAL, ctx)`. Without `cold`, old entries are deleted. |
 | `journalSize` | `120` | How many recent events the object sends clients. Older ones stay in the journal. |
 | `journalRetentionDays` | none | Deprecated. Same as `journal: { maxAgeMs: days * 24 * 3600_000 }`. |
+| `operations` | none | Invoked actors that run as durable operations. See [Durable operations](#durable-operations). |
 | `pace` | `0` | Milliseconds to wait before each outgoing message, so people can watch it travel. |
 | `park` | none | Hands each outgoing message to a debugger clock, which can hold it until you step. |
 | `traceId` | a new UUID | `(event, name) => string \| undefined`. The trace an event from outside starts, when it has no envelope. The checkout uses the order id. See [Tracing](/sdk/journal/#tracing-across-objects). |
@@ -69,6 +70,45 @@ Use them for anything that touches the outside world. A machine declares an acti
 | `history.at(seq)` | The object as it was right after entry `seq`, rebuilt from the [journal](/sdk/journal/). |
 | `reset()` | Throw the machine and its history away, and start it again from `input`. |
 | `use(capability)` | Add another [Lifecycle](https://developers.cloudflare.com/agents/) capability to the object. |
+
+## Durable operations
+
+An invoked promise restarts from scratch when its object is evicted. For calls to the outside world, list it under `operations` instead of `actors`: it runs as a [`durability`](https://github.com/avenceslau/durability) operation, which keeps running in the scheduler while the object is away, and the restored child reads its result back.
+
+```ts
+readonly machine = new DurableMachine(this, buildMachine, {
+  operations: {
+    // The build's concurrency limit, from the Entitlements service.
+    buildLimit: {
+      run: ({ idempotencyKey, signal }) =>
+        Effect.tryPromise(() => this.env.ENTITLEMENTS.get(this.accountId, { idempotencyKey, signal })).pipe(
+          Effect.map((entitlements) => entitlements.concurrentBuilds),
+        ),
+      timeoutMs: 2_000,
+      // Entitlements is down: use the limit it gave last time, or else 1.
+      fallback: { value: 1 },
+    },
+  },
+});
+```
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| `run` | required | One attempt: `({ input, idempotencyKey, operationId, attempt, signal }) => Effect \| Promise`. |
+| `idempotencyKey` | `<name>:<objectId>` | `(input, objectId) => string`. What the service sees. |
+| `operationId` | `<idempotencyKey>:<input.try>` | `(input, key) => string`. One per try. |
+| `timeoutMs` | 5 minutes | Per attempt. A timed-out attempt counts as failed. |
+| `retries` | `1` | Attempts per try. Keep it at 1 to let the machine retry, as a transition. |
+| `concurrency` | no limit | How many may run at once in this object (an Effect semaphore). |
+| `fallback` | none | `{ value }`. On failure, finish with the last result this object got, else `value`, instead of an error. |
+
+### Why two ids
+
+They answer different questions. The **idempotency key** names the work for the service, so it is the same on every try: a charge that went through but whose answer timed out is answered, not taken again. The **operation id** names one try for this object, so it changes with each try: a retry is a new operation, and the machine's `retrying → charging` stays a visible transition, while a restarted object reads its current try back instead of running it again.
+
+The checkout's `chargeCard` keys each charge by `chargeCard:<orderId>:<attempt>`: an order's next attempt may use another card, so it is a new charge. Its tries share that key, and the pretend provider answers a repeated key with the first outcome, as a real one does.
+
+An eviction can cut an attempt off. It runs again (two extra attempts are kept for that), so pass the idempotency key on to the service.
 
 ## Changing a machine
 

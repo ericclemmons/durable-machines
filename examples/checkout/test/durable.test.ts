@@ -4,7 +4,7 @@ import { abortAllDurableObjects, env, runInDurableObject } from "cloudflare:test
 import { exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
 import type { MachineView, SendResult } from "durable-machines/protocol";
-import type { Order, Payment } from "../src/worker/objects";
+import { provider, type Order, type Payment } from "../src/worker/objects";
 import { viewOf } from "./driver";
 import { ADDRESS, MUG } from "./model";
 
@@ -220,6 +220,29 @@ describe("messages", () => {
     // Before the fix, the late failure moved the paid order to `declined`.
     expect(settled.root.value).toBe("confirmed");
     expect(settled.root.context.notice).toMatch(/^Couldn't reach Payment\/late-failure: Gave up: connection reset/);
+  });
+});
+
+describe("operations", () => {
+  it("charges a card once when the provider's answer to the first try was lost", async () => {
+    // Card 0119 is charged on the first try, but the answer times out. The machine tries again
+    // (a new operation, visible as `retrying`) with the same idempotency key, and gets that charge.
+    const orderId = "idempotent";
+    await setPace(orderId, 0, 0);
+    await checkout(orderId, "0119");
+    const view = await orderIn(orderId, "confirmed");
+    expect(view.root.value).toBe("confirmed");
+    const payment = await viewOf(payments.getByName(orderId));
+    expect(payment.journal.map((e) => `${e.kind} ${JSON.stringify(e.to)}`)).toContain('transition "retrying"');
+    const keys = [...provider.outcomes.keys()].filter((key) => key.startsWith(`chargeCard:${orderId}:`));
+    expect(keys).toEqual([`chargeCard:${orderId}:1`]);
+    const outcome = provider.outcomes.get(keys[0]!)!;
+    expect(outcome._tag === "Success" && outcome.value).toBe(payment.root.context.chargeId);
+    // One durable operation per try.
+    await runInDurableObject(payments.getByName(orderId), (_payment: Payment, state) => {
+      const ids = state.storage.sql.exec<{ id: string }>("SELECT id FROM durability_calls ORDER BY id").toArray().map((r) => r.id);
+      expect(ids).toEqual([`chargeCard:${orderId}:1:0`, `chargeCard:${orderId}:1:1`]);
+    });
   });
 });
 

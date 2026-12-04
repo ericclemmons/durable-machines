@@ -19,7 +19,7 @@ class ProviderTimeout extends Data.TaggedError("ProviderTimeout")<{ message: str
  * A stand-in for a payment provider's API, with its test cards. Like a real provider, it keeps
  * the outcome of each idempotency key and answers a repeat with it, so a repeat never charges again.
  */
-const provider = {
+export const provider = {
   outcomes: new Map<string, Exit.Exit<string, CardDeclined>>(),
 
   charge(idempotencyKey: string, card: Card) {

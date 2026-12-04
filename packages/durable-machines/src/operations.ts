@@ -1,4 +1,4 @@
-import { Durability, type DurableCall, type DurableOperation } from "durability";
+import { Durability, NonRetryableError, type DurableCall, type DurableOperation } from "durability";
 import { Effect, Semaphore } from "effect";
 import { createAsyncLogic, type AnyActorLogic } from "xstate";
 
@@ -37,7 +37,11 @@ export type Operation<TInput, TOutput> = {
   operationId?: (input: TInput, idempotencyKey: string) => string;
   /** Milliseconds before an attempt is aborted and counts as failed. Defaults to 5 minutes. */
   timeoutMs?: number;
-  /** Attempts per try before it fails. Defaults to 1: the machine decides whether to try again. */
+  /**
+   * Attempts per try when `run` fails or times out. Defaults to 1: the machine decides whether to
+   * try again, and shows it. Two more attempts are kept for attempts an eviction cut off, which
+   * count too: a restarted object runs the try again (with the same idempotency key).
+   */
   retries?: number;
   /** How many of these may run at once in this object (an Effect semaphore). Defaults to no limit. */
   concurrency?: number;
@@ -51,6 +55,8 @@ export type Operation<TInput, TOutput> = {
 export type AnyOperation = Operation<any, any>;
 
 const LAST_PREFIX = "xstate:last:";
+/** Attempts kept, on top of `retries`, for attempts an eviction cut off. */
+const INTERRUPTED_ATTEMPTS = 2;
 
 type Result = Awaited<ReturnType<DurableOperation<(call: DurableCall<unknown>) => unknown>["getResult"]>>;
 
@@ -74,11 +80,10 @@ export class MachineOperations {
       context: ctx,
       channel: "durable-machines",
       handlers,
-      retries: { maxAttempts: 1 },
       methods: Object.fromEntries(
-        Object.entries(specs).map(([name, { timeoutMs, retries }]) => [
+        Object.entries(specs).map(([name, { timeoutMs, retries = 1 }]) => [
           name,
-          { ...(timeoutMs === undefined ? {} : { attemptTimeoutMs: timeoutMs }), ...(retries === undefined ? {} : { retries: { maxAttempts: retries } }) },
+          { ...(timeoutMs === undefined ? {} : { attemptTimeoutMs: timeoutMs }), retries: { maxAttempts: retries + INTERRUPTED_ATTEMPTS } },
         ]),
       ),
     });
@@ -106,7 +111,13 @@ export class MachineOperations {
       return Effect.isEffect(result) ? result : Effect.tryPromise({ try: () => result, catch: (error) => error });
     });
     const limit = this.#limits.get(name);
-    return Effect.runPromise(limit ? Semaphore.withPermits(limit, 1)(run) : run, { signal });
+    try {
+      return await Effect.runPromise(limit ? Semaphore.withPermits(limit, 1)(run) : run, { signal });
+    } catch (error) {
+      // Out of `retries`: the failure is the machine's to handle now, not the scheduler's.
+      if (attempt >= (spec.retries ?? 1)) throw new NonRetryableError(error instanceof Error ? error.message : String(error));
+      throw error;
+    }
   }
 
   /**

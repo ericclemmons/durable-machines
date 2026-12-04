@@ -262,3 +262,26 @@ Missing:
 - Is a remote child worth it here? Spawned children work co-located. A remote
   child would need the address mapping, a completion API and per-child placement
   that `xstate/durable` does not have yet.
+
+## Operations and concurrency
+
+`operations` (in `operations.ts`) turns invoked actors into `durability` operations on the same
+scheduler, channel `durable-machines`. The provided actor registers `<idempotencyKey>:<try>`
+(a no-op when it exists, as after a restart) and waits for `getResult` to settle, woken by the
+operation's lifecycle events and every second. `run` returns an Effect or a Promise; attempts
+run with `Effect.runPromise(…, { signal })`. A failure past `retries` is a `NonRetryableError`,
+so the machine handles it; two spare attempts cover attempts an eviction cut off.
+
+Limits:
+
+| Scope | Tool | Where |
+| --- | --- | --- |
+| One object | `concurrency: n` on an operation: an Effect `Semaphore`, held around each attempt | `operations.ts` |
+| Many objects | A machine that owns the queue (the bank's `Bank`: `idle` / `clearing`, queue in context) | the machine |
+
+`DurabilitySemaphore` (experimental) was considered for limits across objects. It needs its own
+holder Durable Object, the Vite plugin's `exportName` injection and `@durability/transforms`, and
+it keeps the queue out of the machine, so the diagram couldn't show why a transfer waits. Use it
+when a limit has many permits and groups (say, per-account build concurrency), not for a
+one-at-a-time queue.
+

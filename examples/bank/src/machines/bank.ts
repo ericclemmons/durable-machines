@@ -22,6 +22,11 @@ const seen = (context: BankContext, accountId: string) => [accountId, ...context
  * The one clearing house every transfer goes through, shared by every visitor.
  * It clears one transfer at a time, so when it's busy your transfer waits
  * behind everyone else's.
+ *
+ * This is a limit across objects, and it is the machine's on purpose: the queue is in context
+ * and `idle`/`clearing` are states, so the diagram shows who waits and why. A
+ * `DurabilitySemaphore` would hold the same limit in library tables, out of the diagram, and
+ * needs a holder object of its own; it pays off for limits with many permits and many groups.
  */
 export const bankMachine = setup({
   validator: standardSchemaValidator(),
