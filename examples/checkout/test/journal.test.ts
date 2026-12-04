@@ -3,7 +3,7 @@ import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import type { JournalEntry, MachineView } from "durable-machines/protocol";
-import type { Order } from "../src/worker/objects";
+import type { Order, Payment } from "../src/worker/objects";
 import { viewOf } from "./driver";
 import { ADDRESS, MUG } from "./model";
 
@@ -84,6 +84,33 @@ describe("journal", () => {
     // The object starts before the message's turn, so its init has no trace.
     const untraced = payment.journal.filter((e) => e.kind !== "restored" && e.event.type !== "xstate.init" && e.traceId !== orderId);
     expect(untraced.map((e) => `${e.seq} ${e.kind} ${e.event.type}`)).toEqual([]);
+  });
+
+  it("gives a sent message and its arrival the same message id", async () => {
+    const orderId = "journal-message-id";
+    const order = env.Order.getByName(orderId);
+    const payment = env.Payment.getByName(orderId);
+    await runInDurableObject(order, (o: Order) => o.machine.setClock({ playing: true, pace: 0 }));
+    await runInDurableObject(payment, (p: Payment) => p.machine.setClock({ playing: true, pace: 0 }));
+    await post(orderId, { type: "ADD_ITEM", sku: MUG.sku });
+    await post(orderId, { type: "CHECKOUT" });
+    await post(orderId, { type: "SUBMIT", address: ADDRESS, card: "4242" });
+    for (let end = Date.now() + 20_000; (await viewOf(order)).root.value !== "confirmed" && Date.now() < end; ) await scheduler.wait(50);
+
+    const sent = (await viewOf(order)).journal.filter((e) => e.kind === "sent");
+    expect(sent.map((e) => e.event.type)).toEqual(["payment.charge"]);
+    const received = (await viewOf(payment)).journal;
+    for (const e of sent) {
+      expect(e.messageId).toBeDefined();
+      const arrived = received.filter((r) => r.messageId === e.messageId);
+      expect(arrived.map((r) => `${r.kind} ${r.event.type}`)).toEqual([`transition ${e.event.type}`]);
+    }
+
+    // The same message again: the Payment journals a duplicate under the same id.
+    const [charge] = sent;
+    expect(await payment.send(charge!.event as never, { messageId: charge!.messageId!, from: charge!.source })).toMatchObject({ ok: true, duplicate: true });
+    const duplicate = (await viewOf(payment)).journal.at(-1);
+    expect(duplicate).toMatchObject({ kind: "duplicate", messageId: charge!.messageId });
   });
 
   it("moves a journal from the old table, then rewinds only what came after", async () => {
