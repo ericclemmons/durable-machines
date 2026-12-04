@@ -1470,7 +1470,7 @@ function invoking(checkpoint: DurableCheckpoint) {
 function contextChanges(before: unknown, after: unknown): NonNullable<JournalEntry["changes"]> {
   const a = toJSON((before ?? {}) as Record<string, unknown>);
   const b = toJSON((after ?? {}) as Record<string, unknown>);
-  const changes: NonNullable<JournalEntry["changes"]> = {};
+  const changes: Record<string, { before?: unknown; after?: unknown }> = {};
   for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
     if (JSON.stringify(a[key]) === JSON.stringify(b[key])) continue;
     changes[key] = { ...(key in a ? { before: a[key] } : {}), ...(key in b ? { after: b[key] } : {}) };

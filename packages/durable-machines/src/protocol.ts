@@ -5,95 +5,113 @@
 // processed and the snapshots of the actors they changed.
 
 import { Schema } from "effect";
+import type { Mutable } from "effect/Types";
 
-export type AnyEvent = { type: string; [key: string]: unknown };
+// The view, journal and frame types are derived from schemas, so a client can decode what
+// arrives over the WebSocket or from an RPC call instead of casting it.
 
-export type JournalEntry = {
-  seq: number;
-  at: number;
+export const AnyEvent = Schema.StructWithRest(Schema.Struct({ type: Schema.String }), [Schema.Record(Schema.String, Schema.Unknown)]);
+export type AnyEvent = typeof AnyEvent.Type;
+
+/** An RFC 6902 JSON Patch. */
+export const JsonPatch = Schema.mutable(
+  Schema.Array(Schema.Struct({ op: Schema.Literals(["add", "remove", "replace"]), path: Schema.String, value: Schema.optionalKey(Schema.Unknown) })),
+);
+export type JsonPatch = typeof JsonPatch.Type;
+
+export const JournalEntry = Schema.Struct({
+  seq: Schema.Number,
+  at: Schema.Number,
   /** Actor inside this Durable Object: the root machine id, or a child id. */
-  actor: string;
+  actor: Schema.String,
   /**
    * `sent`: a message the transition just before it queued in the outbox.
    * `delivered`: only in entries written before messages were journaled as `sent`.
    */
-  kind: "transition" | "restored" | "unhandled" | "rejected" | "duplicate" | "sent" | "delivered" | "retrying" | "dead-letter";
-  event: AnyEvent;
-  from: unknown;
-  to: unknown;
+  kind: Schema.Literals(["transition", "restored", "unhandled", "rejected", "duplicate", "sent", "delivered", "retrying", "dead-letter"]),
+  event: AnyEvent,
+  from: Schema.Unknown,
+  to: Schema.Unknown,
   /** Who sent the event: a child id, another Durable Object, or `external`. */
-  source: string;
+  source: Schema.String,
   /** For outbox entries: the receiving Durable Object (`Class/name`). */
-  target?: string;
-  detail?: string;
+  target: Schema.optionalKey(Schema.String),
+  detail: Schema.optionalKey(Schema.String),
   /**
    * For transitions: the top-level context keys the transition changed, with their old and new
    * values (a missing side means the key wasn't there). Clients rebuild past contexts from these.
    * Absent in entries written before it existed.
    */
-  changes?: Record<string, { before?: unknown; after?: unknown }>;
+  changes: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.Struct({ before: Schema.optionalKey(Schema.Unknown), after: Schema.optionalKey(Schema.Unknown) })),
+  ),
   /**
    * The cross-object message this entry is about: on `sent`, the id of the message queued;
    * on the receiver, the id of the message that caused it. Same id on both sides.
    */
-  messageId?: string;
+  messageId: Schema.optionalKey(Schema.String),
   /** The trace this entry belongs to: the id of the event that started the chain, carried by every message it causes. */
-  traceId?: string;
+  traceId: Schema.optionalKey(Schema.String),
   /** On `sent`: the `seq` of the transition whose action queued the message. */
-  cause?: number;
+  cause: Schema.optionalKey(Schema.Number),
   /**
    * The RFC 6902 patch from the object's state after this entry back to the state before it.
    * Kept in the server's journal for `history.at(seq)`; clients don't get it.
    */
-  undo?: JsonPatch;
-};
+  undo: Schema.optionalKey(JsonPatch),
+});
+/** Mutable: the object numbers and links its entries before it saves them. */
+export type JournalEntry = Mutable<typeof JournalEntry.Type>;
 
-/** An RFC 6902 JSON Patch. */
-export type JsonPatch = Array<{ op: "add" | "remove" | "replace"; path: string; value?: unknown }>;
+export const ActorView = Schema.Struct({
+  id: Schema.String,
+  src: Schema.String,
+  value: Schema.Unknown,
+  status: Schema.String,
+  context: Schema.Record(Schema.String, Schema.Unknown),
+});
+export type ActorView = typeof ActorView.Type;
 
 /** An object as it was right after journal entry `seq`. `root` is null before the object was created. */
-export type ObjectState = { seq: number; root: ActorView | null; children: ActorView[] };
+export const ObjectState = Schema.Struct({ seq: Schema.Number, root: Schema.NullOr(ActorView), children: Schema.mutable(Schema.Array(ActorView)) });
+export type ObjectState = typeof ObjectState.Type;
 
-export type ActorView = {
-  id: string;
-  src: string;
-  value: unknown;
-  status: string;
-  context: Record<string, unknown>;
-};
+export const OutboxItem = Schema.Struct({ id: Schema.String, to: Schema.String, event: AnyEvent, due: Schema.Number, attempts: Schema.Number });
+export type OutboxItem = typeof OutboxItem.Type;
 
-export type OutboxItem = { id: string; to: string; event: AnyEvent; due: number; attempts: number };
-
-export type MachineView = {
-  name: string;
-  className: string;
-  machineId: string;
+export const MachineView = Schema.Struct({
+  name: Schema.String,
+  className: Schema.String,
+  machineId: Schema.String,
   /** XState v6 JSON definitions, keyed by machine id / actor src. Sent once, on connect. */
-  definitions: Record<string, unknown>;
-  root: ActorView;
-  children: ActorView[];
-  journal: JournalEntry[];
-  outbox: OutboxItem[];
-  deadLetters: number;
-};
+  definitions: Schema.Record(Schema.String, Schema.Unknown),
+  root: ActorView,
+  children: Schema.mutable(Schema.Array(ActorView)),
+  journal: Schema.mutable(Schema.Array(JournalEntry)),
+  outbox: Schema.mutable(Schema.Array(OutboxItem)),
+  deadLetters: Schema.Number,
+});
+export type MachineView = typeof MachineView.Type;
 
-export type MachineCommit = {
-  type: "xstate.commit";
+export const MachineCommit = Schema.Struct({
+  type: Schema.Literal("xstate.commit"),
   /** New journal entries since the last frame: the events, in order. */
-  entries: JournalEntry[];
+  entries: Schema.mutable(Schema.Array(JournalEntry)),
   /** Actors whose snapshot changed. */
-  actors: ActorView[];
+  actors: Schema.mutable(Schema.Array(ActorView)),
   /** Child actors that stopped and were removed. */
-  removed: string[];
-  outbox: OutboxItem[];
-  deadLetters: number;
-};
+  removed: Schema.mutable(Schema.Array(Schema.String)),
+  outbox: Schema.mutable(Schema.Array(OutboxItem)),
+  deadLetters: Schema.Number,
+});
+export type MachineCommit = typeof MachineCommit.Type;
 
 /** Pages back through the whole journal: entries before `before` (a `seq`), oldest first. */
 export type HistoryRequest = { before?: number; limit?: number };
 
 /** Sent after a reset, and when an object made with `createdBy` is created: the client replaces its view. */
-export type MachineReset = { type: "xstate.reset"; view: MachineView };
+export const MachineReset = Schema.Struct({ type: Schema.Literal("xstate.reset"), view: MachineView });
+export type MachineReset = typeof MachineReset.Type;
 
 /** What `send` answers. A schema, so a client can decode the RPC result instead of casting it. */
 export const SendResult = Schema.Union([
