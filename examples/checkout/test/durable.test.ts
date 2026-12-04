@@ -79,6 +79,33 @@ describe("crashes", () => {
     await abortAllDurableObjects();
     expect((await orderIn("crash-outbox", "confirmed")).root.value).toBe("confirmed");
   });
+
+  it("delivers an outbox message an older version left as a Lifecycle job", async () => {
+    const orderId = "lifecycle-job";
+    await setPace(orderId, 60_000, 0);
+    await checkout(orderId, "4242");
+    // Make the waiting message look like one 0.2 wrote: a Lifecycle `deliver` job, due now.
+    await runInDurableObject(env.Order.getByName(orderId), (_order: Order, state) => {
+      const { sql } = state.storage;
+      const [row] = sql.exec<{ id: string; delivery: string }>("SELECT id, delivery FROM xstate_outbox").toArray();
+      expect(row).toBeDefined();
+      sql.exec("DELETE FROM xstate_outbox");
+      // The columns this needs from agents' table; Lifecycle creates it only once a job is pushed.
+      sql.exec("CREATE TABLE IF NOT EXISTS cf_agents_jobs (id TEXT PRIMARY KEY, capability TEXT NOT NULL, fn TEXT NOT NULL, time INTEGER NOT NULL, payload TEXT)");
+      sql.exec("INSERT INTO cf_agents_jobs (id, capability, fn, time, payload) VALUES (?, 'xstate', 'deliver', ?, ?)", row!.id, Date.now(), row!.delivery);
+      sql.exec("INSERT INTO cf_agents_jobs (id, capability, fn, time) VALUES ('xstate-prune-journal', 'xstate', 'prune-journal', ?)", Date.now() + 86_400_000);
+    });
+    await abortAllDurableObjects();
+    const view = await orderIn(orderId, "confirmed");
+    expect(view.root.value).toBe("confirmed");
+    expect(view.journal.filter((e) => e.kind === "dead-letter")).toEqual([]);
+    await runInDurableObject(env.Order.getByName(orderId), (_order: Order, state) => {
+      expect(state.storage.sql.exec("SELECT count(*) AS n FROM cf_agents_jobs").one().n).toBe(0);
+      expect(state.storage.sql.exec("SELECT count(*) AS n FROM xstate_outbox").one().n).toBe(0);
+    });
+    // The Payment charged once.
+    expect((await viewOf(payments.getByName(orderId))).journal.filter((e) => e.event.type === "payment.charge")).toHaveLength(1);
+  });
 });
 
 describe("messages", () => {
@@ -116,7 +143,7 @@ describe("messages", () => {
     await post(orderId, { type: "SUBMIT", address: ADDRESS, card: "4242" });
     const view = await orderIn(orderId, "declined", 30_000);
     const kinds = view.journal.map((e) => e.kind);
-    // Lifecycle tries 5 times; each failure is journaled before the message is given up.
+    // The outbox tries 5 times; each failure is journaled before the message is given up.
     expect(kinds.filter((k) => k === "retrying")).toHaveLength(5);
     expect(kinds).toContain("dead-letter");
     expect(view.root.context.notice).toMatch(/^Couldn't reach the payment service: Gave up: network down/);
@@ -134,6 +161,62 @@ describe("messages", () => {
         },
       }),
     });
+
+  it("delivers once when two deliver runs overlap", async () => {
+    // A run that timed out is retried while it still goes on. Here the first send is slow and
+    // succeeds; a second run on its own would fail fast and, on its last attempt, give up.
+    const orderId = "overlap";
+    await setPace(orderId, 60_000, 0);
+    let sends = 0;
+    faultPayment((real) => ({
+      getByName: (name) => ({
+        send: async (event, envelope) => {
+          sends++;
+          if (sends > 1) throw new Error("connection reset");
+          await scheduler.wait(500);
+          return real.getByName(name).send(event, envelope);
+        },
+      }),
+    }));
+    await checkout(orderId, "4242");
+    await runInDurableObject(env.Order.getByName(orderId), async (order: Order, state) => {
+      state.storage.sql.exec("UPDATE xstate_outbox SET due = 0, attempts = 4");
+      const deliverDue = (order.machine as unknown as Record<symbol, () => Promise<void>>)[Symbol.for("durable-machines.deliverDue")]!.bind(order.machine);
+      await Promise.all([deliverDue(), deliverDue()]);
+    });
+    expect(sends).toBe(1);
+    const view = await orderIn(orderId, "confirmed");
+    expect(view.root.value).toBe("confirmed");
+    expect(view.journal.filter((e) => e.kind === "dead-letter" || e.event.type === "outbox.failed")).toEqual([]);
+  });
+
+  it("doesn't set the deliver alarm in the past for a row another run is still sending", async () => {
+    const orderId = "overlap-hung";
+    await setPace(orderId, 60_000, 0);
+    faultPayment((real) => ({
+      getByName: (name) => ({
+        send: async (event, envelope) => {
+          await scheduler.wait(1_500);
+          return real.getByName(name).send(event, envelope);
+        },
+      }),
+    }));
+    await checkout(orderId, "4242");
+    await runInDurableObject(env.Order.getByName(orderId), async (order: Order, state) => {
+      const { sql } = state.storage;
+      sql.exec("UPDATE xstate_outbox SET due = 0");
+      const deliverDue = (order.machine as unknown as Record<symbol, () => Promise<void>>)[Symbol.for("durable-machines.deliverDue")]!.bind(order.machine);
+      const hung = deliverDue();
+      await scheduler.wait(50);
+      // The second run finds only the hung row, overdue since 1970. It leaves the alarm to the
+      // hung run, which sets it when it finishes.
+      await deliverDue();
+      const past = sql.exec("SELECT scheduled_at FROM durability_alarms WHERE name LIKE '%deliver%' AND scheduled_at <= ?", Date.now()).toArray();
+      expect(past).toEqual([]);
+      await hung;
+    });
+    expect((await orderIn(orderId, "confirmed")).root.value).toBe("confirmed");
+  });
 
   it("confirms a declined order when the Payment took the charge after all", async () => {
     // The outbox gives up within 4 s; the Payment's 5 s pace makes its answer come later.

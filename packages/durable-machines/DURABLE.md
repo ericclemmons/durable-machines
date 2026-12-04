@@ -18,17 +18,18 @@ export class Account extends DurableObject<Env> {
 The constructor still provides `actions`, `actors`, `guards` and `delays` to
 `logic.provide()`, reads bindings from `host.env`, installs
 `Lifecycle.install(host).use(this).use(this.webSockets)`, and broadcasts commits to
-`machine.webSockets`. `createDurable` runs on the provided logic.
+`machine.webSockets`. `createDurable` runs on the provided logic. The object's `alarm()` is
+`durability`'s scheduler (see [Alarms](#alarms)); Lifecycle runs no jobs.
 
 ## Loop
 
 ```
 boot (onStart, reset, failed turn)
   restore(checkpoint) | initialTransition(input)  ->  executeEffects(effects)
-per turn (send, wake job, dead letter, child reported up)
+per turn (send, wake alarm, dead letter, child reported up)
   transition(state, event) -> executeEffects(effects)
   drain the mailbox (events children sent to the root) the same way
-  checkpoint(state) + inbox ids + outbox jobs + wake job  in one transactionSync
+  checkpoint(state) + journal + inbox ids + outbox rows + wake/deliver alarms  in one storage.transaction
   broadcast xstate.commit
 ```
 
@@ -47,9 +48,9 @@ turn of its own.
 | `enqueueRootEvent` | In-memory mailbox, drained in the same turn. |
 | `scheduleTimer` | `Map<"${address}:${JSON.stringify(timer)}", { address, timer, at }>`, saved with the checkpoint. A key already in the map keeps its deadline (restore must not extend it). |
 | `cancelTimer` / `cancelAllTimers` | Delete from the map. |
-| (wake) | One Lifecycle job `xstate-wake` at the earliest `at`. When it runs, each due timer becomes `{ type: "xstate.timer", ...timer }`: `transition()` for the root, `deliverEvent(ref, ref, event)` for a child found with `getActorRef(state, address)`. A child that is gone is skipped. |
+| (wake) | The `wake` named alarm at the earliest `at`. When it runs, each due timer becomes `{ type: "xstate.timer", ...timer }`: `transition()` for the root, `deliverEvent(ref, ref, event)` for a child found with `getActorRef(state, address)`. A child that is gone is skipped. |
 | `deadLetter` | Journaled as `rejected`; the reason and schema issues are returned by `send()`. The `unhandled` entry inspection reports for the same event is dropped. |
-| `deliver()` (host API) | Recorded, then `lifecycle.jobs.push` inside the turn's `transactionSync` (rows insert synchronously). Journaled as `sent` right after the root transition whose action called it (`executeAction` marks the root's actions), ahead of child transitions its earlier effects caused. A successful delivery writes no entry; its commit frame still goes out so clients drop the outbox item. |
+| `deliver()` (host API) | Recorded, then inserted into `xstate_outbox` in the turn's transaction, which also sets the `deliver` alarm for the earliest row. Journaled as `sent` right after the root transition whose action called it (`executeAction` marks the root's actions), ahead of child transitions its earlier effects caused. A successful delivery writes no entry; its commit frame still goes out so clients drop the outbox item. |
 | `inspect` option | Same `JournalEntry` records and `ActorView`s as before. Actors are keyed by address. A timer firing is journaled as the event it delivers (`xstate.after`, `xstate.timeout.state`). |
 | `startActor`, `stopActor`, `terminateActor`, `sendEvent`, `runLogic` | Not implemented: local behavior. Children are co-located and embedded in the checkpoint. |
 
@@ -73,9 +74,8 @@ turn of its own.
   from the head down to `seq` (both also on `MachineCallables`, as `history` and `at`). Undo
   patches are per entry: `#onInspect` keeps a running state, and the turn's last entry also
   carries whatever the running state missed, measured against the checkpoint. The daily
-  `xstate-prune-journal` Lifecycle job runs `log.trim()` (30 days by default; `journal.cold`
-  flushes instead of deleting). The log schedules nothing itself, so durability never touches
-  the physical alarm Lifecycle owns. A journal from an older version (the `xstate_journal`
+  `prune` named alarm runs `log.trim()` (30 days by default; `journal.cold` flushes instead of
+  deleting). A journal from an older version (the `xstate_journal`
   table, or inline in the checkpoint) moves into the log on boot, renumbered without gaps.
 - Every row carries the turn's `traceId` (the envelope's, else the `traceId` option's, else a
   new UUID; timers keep the trace that set them, kicked turns continue the last one) and, for
@@ -91,8 +91,37 @@ turn of its own.
 
 Adapter operations return synchronously, which `createDurable` treats as accepted.
 Nothing reaches storage until the turn's effects and mailbox settle. Then a single
-`transactionSync` writes the checkpoint, journal rows, inbox ids, timer map, outbox jobs
-and the wake job. A snapshot and the messages it produced commit together or not at all.
+`storage.transaction` writes the checkpoint, journal rows, inbox ids, timer map and outbox
+rows, and sets the `wake` and `deliver` alarms (durability writes alarm rows and reconciles
+the physical alarm inside the same transaction). A snapshot and the messages it produced
+commit together or not at all.
+
+## Alarms
+
+`durability` owns the object's physical alarm. `DurableMachine` defines `host.alarm` (and
+throws if the class already has one), so Lifecycle never installs its own alarm handler and,
+pushing no jobs, never calls `setAlarm`. Three named alarms on the `durable-machines` channel
+of a `DurabilityAlarms` do the work:
+
+| Alarm | Runs | Replaces |
+| --- | --- | --- |
+| `wake` | Due timers, and the 10 s resume while an invoked promise or callback runs | Lifecycle job `xstate-wake` |
+| `deliver` | Every due `xstate_outbox` row, then sets itself for the next one not in flight (the run sending a row sets the alarm when it finishes) | Lifecycle jobs `fn: "deliver"` |
+| `prune` | `log.trim()`, daily (`every(DAY_MS)`, kept scheduled with `raiseActivity`) | Lifecycle job `xstate-prune-journal` |
+
+Delivery keeps its rules: a fresh stub per attempt, 5 attempts with exponential backoff
+(250 ms base, 10 s cap, jittered), an overloaded receiver backs off separately (1 s base,
+60 s cap, 8 times), a rejection or unknown binding dead-letters at once, and a dead letter
+deletes the row in the transaction of its `outbox.failed` turn. A row is deleted after a
+successful delivery; an object that stops before that sends it again, and the receiver drops
+the duplicate by message id. The clock parks a row by setting `due` a year out and releases
+it by setting `due` to now.
+
+Migration: on start, `xstate`'s rows in Lifecycle's `cf_agents_jobs` table are re-enqueued.
+`deliver` jobs become `xstate_outbox` rows with the same id, payload and due time; `wake` and
+`prune-journal` jobs are dropped, because the checkpoint's timers and `raiseActivity` set
+their alarms again. The rows are read and deleted with SQL: Lifecycle's `jobs.cancel()` would
+re-arm the alarm from an empty queue, which deletes the one durability set.
 
 If a turn throws (an action throws, `executeEffects` rejects, the transaction fails),
 recorded intents are discarded and the object reboots from the last committed
@@ -210,7 +239,9 @@ Missing:
 
 - `actor` is now a read-only facade `{ id, getSnapshot() }`, deprecated. There is no live
   root actor to send to. Use `snapshot` (new) or `send()`.
-- `onStart`, `onJobError` are async.
+- `onStart` is async. `onJob` and `onJobError` are gone: Lifecycle runs no jobs for the machine.
+- The host class must not define `alarm()`. Attach other `durability` helpers with
+  `{ context: ctx }`; they share the scheduler the machine created.
 - Storage: `xstate:actor` now holds `{ checkpoint, timers, seq, inbox, deadLetters }`; the
   journal lives in `xstate_journal`. The old `{ snapshot, ... }` shape still restores (as a bare snapshot).
 - Journal kind `delivered` is now `sent` (written with the transition, not after delivery).

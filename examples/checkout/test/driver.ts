@@ -1,5 +1,5 @@
 // Drives the real Order and Payment Durable Objects through a model path.
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { expect } from "vitest";
 import type { JournalEntry, MachineView } from "durable-machines/protocol";
@@ -31,7 +31,15 @@ const viewProjection = (view: MachineView) => projectionOf(view.root.value, view
 /** RPC types can't carry `MachineView`'s `unknown` fields, so the stub's `view()` is typed here. */
 export const viewOf = (stub: { view(): unknown }) => stub.view() as Promise<MachineView>;
 
-const objects = (orderId: string) => ({ order: env.Order.getByName(orderId), payment: env.Payment.getByName(orderId) });
+/** A fresh stub on every read: a stub to an object that was aborted stays broken. */
+const objects = (orderId: string) => ({
+  get order() {
+    return env.Order.getByName(orderId);
+  },
+  get payment() {
+    return env.Payment.getByName(orderId);
+  },
+});
 
 /** Wait until `read` returns something `done` accepts, or give up after `ms`. */
 async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, ms = 15_000): Promise<T> {
@@ -52,10 +60,13 @@ async function command(orderId: string, event: OrderEvent) {
   return (await response.json()) as { ok: boolean; value?: unknown; error?: string };
 }
 
-/** Stop the object and drop its memory; the next call restores it from storage. */
+/**
+ * Stop the object at once and drop its memory, as a crash would; the next call restores it
+ * from storage. Not `evictDurableObject`: that waits for work in flight (such as a delivery
+ * the scheduler runs) to finish first, so nothing would ever be cut off.
+ */
 async function evict(stub: DurableObjectStub) {
-  // Rejects when the object isn't running, which is fine: then it has nothing in memory.
-  await evictDurableObject(stub).catch(() => {});
+  await runInDurableObject(stub, (_object, state) => state.abort("evicted")).catch(() => {});
 }
 
 export type RunOptions = { evict: boolean };
@@ -66,10 +77,10 @@ export type RunOptions = { evict: boolean };
  * both objects are evicted after every step, so each step starts from a restored snapshot.
  */
 export async function runPath(path: Path, orderId: string, { evict: evicting }: RunOptions) {
-  const { order, payment } = objects(orderId);
+  const stubs = objects(orderId);
   // No pacing between hops: the tests don't need to watch them travel.
-  await runInDurableObject(order, (o) => o.machine.setClock({ playing: true, pace: 0 }));
-  await runInDurableObject(payment, (p) => p.machine.setClock({ playing: true, pace: 0 }));
+  await runInDurableObject(stubs.order, (o) => o.machine.setClock({ playing: true, pace: 0 }));
+  await runInDurableObject(stubs.payment, (p) => p.machine.setClock({ playing: true, pace: 0 }));
 
   const sut: TestSut<OrderStep, OrderEvent> = {
     projectModel: modelProjection,
@@ -78,21 +89,21 @@ export async function runPath(path: Path, orderId: string, { evict: evicting }: 
         const label = `${path.name} · ${labelOf(event)}`;
         if (event.type === "PAID" || event.type === "FAIL") {
           // The Payment sends these. Wait for the Order to get there.
-          await until(() => viewOf(order), (v) => JSON.stringify(v.root.value) === JSON.stringify(snapshot.value));
+          await until(() => viewOf(stubs.order), (v) => JSON.stringify(v.root.value) === JSON.stringify(snapshot.value));
         } else {
           expect(await command(orderId, event), label).toMatchObject({ ok: true, value: snapshot.value });
         }
         if (!evicting) return;
-        const before = await viewOf(order);
-        await evict(order);
-        await evict(payment);
-        const after = await viewOf(order);
+        const before = await viewOf(stubs.order);
+        await evict(stubs.order);
+        await evict(stubs.payment);
+        const after = await viewOf(stubs.order);
         const seq = before.journal.at(-1)?.seq ?? 0;
         expect(after.journal.filter((e) => e.seq > seq).map((e) => e.kind), `${label} · restored`).toContain("restored");
         // Only the Payment may move the Order meanwhile.
         if (after.journal.every((e) => e.seq <= seq || e.kind === "restored")) expect(after.root, `${label} · restored`).toEqual(before.root);
       },
-      read: async () => viewProjection(await viewOf(order)),
+      read: async () => viewProjection(await viewOf(stubs.order)),
     }),
   };
   const { coverage } = await testPaths(orderMachine, { input, fromEvents: path.steps.map((step) => step.event), strictReplay: true, sut });
@@ -104,23 +115,23 @@ export async function runPath(path: Path, orderId: string, { evict: evicting }: 
   if (last.value === "payment") {
     const [answer] = shopperEvents(last).filter((e) => e.type === "PAID" || e.type === "FAIL");
     const target = answer?.type === "PAID" ? "confirmed" : "declined";
-    const view = await until(() => viewOf(order), (v) => v.root.value === target);
+    const view = await until(() => viewOf(stubs.order), (v) => v.root.value === target);
     expect(view.root.value, `${path.name} · settles`).toBe(target);
   }
 
   // The Payment agrees with the Order: it charged the order's total, and only a confirmed order is paid.
-  const settled = await viewOf(order);
+  const settled = await viewOf(stubs.order);
   const expected = { confirmed: "charged", refund: "refunded", declined: "declined" }[String(settled.root.value)];
   if (expected) {
-    const view = await until(() => viewOf(payment), (v) => v.root.value === expected);
+    const view = await until(() => viewOf(stubs.payment), (v) => v.root.value === expected);
     expect(view.root.value, `${path.name} · Payment`).toBe(expected);
     expect(view.root.context.amount).toBe(totalOf(settled.root.context.items as never));
     expect(view.root.context.chargeId !== null).toBe(expected !== "declined");
   }
 
-  await record(order, observed.order);
-  await record(payment, observed.payment);
-  for (const view of [settled, await viewOf(payment)]) {
+  await record(stubs.order, observed.order);
+  await record(stubs.payment, observed.payment);
+  for (const view of [settled, await viewOf(stubs.payment)]) {
     expect(view.deadLetters, `${path.name} · ${view.className} dead letters`).toBe(0);
     expect(view.journal.filter((e) => e.kind === "rejected"), `${path.name} · ${view.className} rejected`).toEqual([]);
   }

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- `durability` owns the object's alarm. Timers, outbox deliveries and the daily journal trim run as `durability` named alarms (`wake`, `deliver`, `prune`) instead of agents Lifecycle jobs. Lifecycle still starts the object and serves its WebSockets.
+- The outbox is its own `xstate_outbox` table, written in the same transaction as the checkpoint. Delivery rules are unchanged: 5 attempts with backoff, a separate backoff for overloaded receivers, `outbox.failed` when a message is given up.
+- On first start, outbox messages an older version left as Lifecycle jobs move to `xstate_outbox` with the same id and due time, and are delivered from there. The old wake and prune jobs are dropped; they are set again from the checkpoint.
+- The host class must not define `alarm()`: the constructor throws if it does.
+- `use()` throws for a capability with `onJob`: Lifecycle jobs can't run without Lifecycle's alarm. On start, the object warns about other capabilities' rows left in `cf_agents_jobs`.
+- Overlapping `deliver` runs skip rows already in flight, and each outcome re-reads the row, so a message is never both delivered and given up. A run sets the next alarm only for rows not in flight; the run sending a row sets it when that ends. A message whose outcome the machine keeps failing to handle is dropped after 5 tries. One run takes at most 50 due rows.
+- **No downgrade to 0.2.** Once an object starts on 0.3, its waiting messages are in `xstate_outbox` and its alarm belongs to `durability`. 0.2 reads neither: those messages would never be sent, and its timers would wait for an alarm that never comes.
+
 ## 0.2.0
 
 - The journal is a [`durability`](https://github.com/avenceslau/durability) `DurabilityLog` in new `durability_log_*` tables. Each entry carries the JSON Patch that undoes it, and `machine.history.at(seq)` (the `at` callable for clients) rebuilds the object as of any entry.
