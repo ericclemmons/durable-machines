@@ -52,8 +52,9 @@ const forgetArrivals = (key: string) => {
 // server (`history.at(seq)`, the `at` callable) from its newest state and the entries' undo
 // patches, so it works for entries from before the page loaded, and after a reload.
 // Answers are cached: an entry's state never changes. null: asked, or the object can't rebuild it.
+// "absent": the object didn't exist yet (seq 0, before its first entry).
 export type Snapshot = Pick<MachineView, "root" | "children">;
-const states = new Map<string, Snapshot | null>();
+const states = new Map<string, Snapshot | "absent" | null>();
 const STATE_LIMIT = 3000;
 
 function forgetStates(key: string) {
@@ -68,7 +69,10 @@ export function snapshotAfter(key: string, seq: number): Snapshot | undefined {
   const view = views.get(key);
   if (view && view.journal.at(-1)?.seq === seq) return { root: view.root, children: view.children };
   const k = `${key}#${seq}`;
-  if (states.has(k)) return states.get(k) ?? undefined;
+  if (states.has(k)) {
+    const known = states.get(k);
+    return known === "absent" ? undefined : (known ?? undefined);
+  }
   if (!callers.has(key)) return undefined;
   states.set(k, null);
   const [oldest] = states.keys();
@@ -76,8 +80,8 @@ export function snapshotAfter(key: string, seq: number): Snapshot | undefined {
   callOn(key, "at", [seq])
     .then((answer) => {
       const state = answer as ObjectState | null;
-      if (!state?.root || !states.has(k)) return;
-      states.set(k, { root: state.root, children: state.children });
+      if (!state || !states.has(k)) return;
+      states.set(k, state.root ? { root: state.root, children: state.children } : "absent");
       emit();
     })
     // An object without `at` (an older version) keeps the journal's rebuilt state.
@@ -85,8 +89,15 @@ export function snapshotAfter(key: string, seq: number): Snapshot | undefined {
   return undefined;
 }
 
-/** The object just before entry `seq`: right after the one before it. */
-export const snapshotBefore = (key: string, seq: number) => (seq > 1 ? snapshotAfter(key, seq - 1) : undefined);
+/**
+ * The object just before entry `seq`: right after the one before it. "not-created" when it
+ * didn't exist yet, so the first entry diffs against nothing.
+ */
+export function snapshotBefore(key: string, seq: number): Snapshot | "not-created" | undefined {
+  if (seq < 1) return undefined;
+  const snapshot = snapshotAfter(key, seq - 1);
+  return states.get(`${key}#${seq - 1}`) === "absent" ? "not-created" : snapshot;
+}
 
 /** Old journals have `delivered` where new ones have `sent`: the inspector reads both as `sent`. */
 const normalize = (entries: ReadonlyArray<JournalEntry>): JournalEntry[] => entries.map((e) => (e.kind === "delivered" ? { ...e, kind: "sent" } : e));
