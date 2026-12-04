@@ -108,9 +108,11 @@ export function EventPanel({
     const rows = shown.slice(-limit);
     const skipped = Math.max(0, shown.length - limit);
     // What each message did where it arrived, by its id, so a sent row can say it.
+    // The sender's own delivery rows (sent, retrying, dead letter) share the id but aren't arrivals.
+    const senderKinds = new Set(["sent", "delivered", "retrying", "dead-letter"]);
     const receiverOf = new Map<string, (typeof all)[number]>();
     for (const r of all)
-      if (r.entry.messageId && r.entry.kind !== "sent" && !receiverOf.has(r.entry.messageId))
+      if (r.entry.messageId && !senderKinds.has(r.entry.kind) && !receiverOf.has(r.entry.messageId))
         receiverOf.set(r.entry.messageId, r);
     return {
       rows,
