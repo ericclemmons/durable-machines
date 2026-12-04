@@ -8,9 +8,6 @@ allowBuilds:
   workerd: true
   core-js-pure: false
 
-minimumReleaseAgeExclude:
-  - durability@5.6.1
-
 # @xstate/test lists vitest ^3 || ^4 as an optional peer; the tests only use @xstate/test/paths, which runs on vitest 5.
 peerDependencyRules:
   allowedVersions:

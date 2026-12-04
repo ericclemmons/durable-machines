@@ -34,7 +34,7 @@ The object keeps one full copy of its state: the newest. Every older state is re
 const before = await this.machine.history.at(41); // the object right after entry 41
 ```
 
-`history.at(seq)` starts from the newest state and applies each later entry's `undo` patch, newest first, until it reaches `seq`. It resolves to `{ seq, root, children }`, where `root` is `null` before the object was created, or to `undefined` once an entry it needs is gone.
+`history.at(seq)` starts from the newest state and applies each later entry's `undo` patch, newest first, until it reaches `seq`. It resolves to `{ seq, root, children }`, where `root` is `null` before the object was created, or to `undefined` once an entry it needs is gone. It walks back at most 5,000 entries; anything older resolves to `undefined` too.
 
 The [Inspector](/sdk/inspector/) uses it for time travel and the State diff. Click an event and it asks the object for the state right after it and right before it. Because the history lives in the object, not the page, you can reload, or open an object days later, and still step back through every event.
 
@@ -53,10 +53,11 @@ A **trace** is one chain of cause and effect, such as one checkout or one transf
   });
   ```
 
-- **How it travels.** Every message `deliver()` sends carries the trace in its envelope (`{ messageId, from, traceId }`). The receiver journals the trace and passes it on to every message it sends in turn, and to the timers it sets.
+- **How it travels.** Every message `deliver()` sends carries the trace in its envelope (`{ messageId, from, traceId }`). The receiver journals the trace and passes it on to every message it sends in turn, to the timers it sets, and to the children it starts. A timer fires in the trace that set it; a child that reports up later, such as an invoked promise, reports in the trace it was started in.
+- **Where no trace applies.** A message sent outside any trace starts its own, with its message id as the trace id. Rows recorded outside a turn don't borrow the last turn's trace.
 - **How the two sides meet.** The sender's `sent` entry and the receiver's entry share the message's `messageId`. The Inspector links a wire to the transition at either end by that id, and a transition to the messages it sent by `cause`, so it never guesses from timing.
 
-A Workflow or Worker that calls `send(event, envelope)` itself can put its own `traceId` in the envelope to join an existing trace.
+A Workflow or Worker that calls `send(event, envelope)` itself can put its own `traceId` in the envelope to join an existing trace. A trace id must be a string of 1 to 128 characters; anything else is ignored.
 
 ## Searching Workers Logs
 
@@ -79,7 +80,11 @@ Each journal entry is also logged as one structured object, which [Workers Logs]
 }
 ```
 
-`owner` is the object that wrote it. `from` and `to` are objects too: who sent the event and who handled it, or for a `sent` entry, this object and the receiver. Transitions add `stateFrom` and `stateTo`. Event payloads aren't logged, only their type. Turn the lines off with `wideEvents: false`.
+`owner` is the object that wrote it. `from` and `to` are objects too: who sent the event and who handled it, or for a `sent` entry, this object and the receiver. Transitions add `stateFrom` and `stateTo`. Event payloads aren't logged, only their type, and a rejected event's `detail` is left out because it can quote the payload. The lines are on by default; turn them off with `wideEvents: false`:
+
+```ts
+new DurableMachine(this, orderMachine, { wideEvents: false });
+```
 
 Turn on observability for your Worker (`observability: { enabled: true }`), then find one trace across every object with the [`cf` CLI](https://developers.cloudflare.com/workers/observability/):
 
@@ -110,6 +115,6 @@ readonly machine = new DurableMachine(this, orderMachine, {
 });
 ```
 
-`r2JournalStorage(bucket, ctx, prefix?)` writes one R2 object per segment, under `durable-machines/journal/<object id>/`. Any `LogColdStorage` from `durability` works. No R2 binding is needed unless you pass one.
+`r2JournalStorage(bucket, ctx, prefix?)` writes one R2 object per segment, under `durable-machines/journal/<object id>/`. `reset()` deletes that object's segments too. Any `LogColdStorage` from `durability` works; give it a `clear()` method to have `reset()` delete its segments, or else expire them with an [R2 lifecycle rule](https://developers.cloudflare.com/r2/buckets/object-lifecycles/) on the prefix. No R2 binding is needed unless you pass one.
 
-An object's journal from before this version moves into the log the first time it starts. Those entries have no `undo` patches, so `history.at()` can rebuild only the states after them.
+An object's journal from before this version moves into the log the first time it starts, 500 entries per transaction, and the old `xstate_journal` table is dropped at the end. A start that's cut off carries on where it stopped. Those entries have no `undo` patches, so `history.at()` can rebuild only the states after them.
