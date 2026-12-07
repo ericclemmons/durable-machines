@@ -29,14 +29,19 @@ pnpm test      # model-based tests against the real Durable Objects
 It also prints `@xstate/test`'s coverage of the plan. After the paths, the test reads every object's journal and fails if a transition the running system can take was never taken, or if one was taken that the model doesn't have (the list of transitions comes from `xstate/graph`). It prints the coverage:
 
 ```text
-Order: states 7/7, transitions 9/11
+Order: states 7/8, transitions 9/14
+  needs a fault, not run here: "payment" -payment.pending-> "unconfirmed"
   needs a fault, not run here: "payment" -outbox.failed-> "declined"
   needs a fault, not run here: "declined" -PAID-> "confirmed"
-Payment: states 7/7, transitions 8/9
+  needs a fault, not run here: "unconfirmed" -PAID-> "confirmed"
+  needs a fault, not run here: "unconfirmed" -FAIL-> "declined"
+Payment: states 7/8, transitions 8/11
   needs a fault, not run here: "refunding" -xstate.error.actor-> "charged"
+  needs a fault, not run here: "charging" -xstate.error.actor-> "unconfirmed"
+  needs a fault, not run here: "unconfirmed" -payment.check-> "charging"
 ```
 
-[`test/durable.test.ts`](test/durable.test.ts) causes the faults: it crashes every object mid-charge, mid-retry and with a message in the outbox, repeats a message, and swaps the Order's `Payment` binding for one that refuses, fails, or loses the answer. The provider's refund never fails, so `refunding → charged` stays untested.
+[`test/durable.test.ts`](test/durable.test.ts) causes the faults: it crashes every object mid-charge, mid-retry and with a message in the outbox, repeats a message, and swaps the Order's `Payment` binding for one that refuses, fails, or loses the answer. It also makes a refund fail and retries it (`refunding → charged`, then a new try of the same refund), makes the provider time out, answer 5xx or lose its answer (asked again with the same key, never declined), and holds a hop for the debugger clock. The `unconfirmed` paths wait for 8 backed-off tries, minutes of real time, so no test runs them end to end.
 
 `pnpm probe:durability` ([`scripts/durability-probe.ts`](scripts/durability-probe.ts)) runs checkouts in Miniflare with the payment provider in the Node process, outside the runtime. It kills the runtime while the provider holds the first charge, starts it again on the same storage, and checks there is one charge under one idempotency key and that the Order and Payment agree on it. It also prints the rows written and alarm writes per checkout, counting the alarm writes durability makes inside `storage.transaction()`. It isn't part of `pnpm test`.
 
