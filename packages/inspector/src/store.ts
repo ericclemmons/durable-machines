@@ -153,8 +153,9 @@ const KIND_STYLE: Record<JournalEntry["kind"], string> = {
 function logEntries(key: string, rootId: string, entries: ReadonlyArray<JournalEntry>) {
   for (const e of entries) {
     const internal = (e.event.type.startsWith("xstate.") && e.kind !== "restored") || e.kind === "unhandled";
+    // A rejected event is the machine's schema doing its job, not a page error.
     const method =
-      e.kind === "dead-letter" || e.kind === "rejected" ? console.error : e.kind === "retrying" ? console.warn : internal ? console.debug : console.log;
+      e.kind === "dead-letter" ? console.error : e.kind === "retrying" || e.kind === "rejected" ? console.warn : internal ? console.debug : console.log;
     const actor = e.actor === rootId ? "" : ` › ${e.actor}`;
     const move = e.kind === "transition" || e.kind === "restored" ? `${formatValue(e.from) || "∅"} → ${formatValue(e.to)}` : e.target ? `→ ${e.target}` : "";
     const from = e.source !== "external" && e.kind === "transition" ? ` (from ${e.source})` : "";
