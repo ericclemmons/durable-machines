@@ -198,7 +198,10 @@ export function SystemMap({
     if (!ready) return;
     if (!parts.length) return setChart({ width: 0, height: 0, nodes: [], edges: [] });
     let live = true;
-    void layoutSystem(key, parts, wires, direction).then((laid) => live && setChart(laid));
+    layoutSystem(key, parts, wires, direction)
+      .then((laid) => live && setChart(laid))
+      // Keep the last layout; the next change lays it out again.
+      .catch((error: unknown) => console.warn("System layout failed", error));
     return () => {
       live = false;
     };

@@ -405,6 +405,8 @@ export function layout(key: string, definition: unknown, direction: "RIGHT" | "D
   const raw = newRaw();
   const promise = run(raw, walk(definition as Json, "", raw), direction);
   cache.set(cacheKey, promise);
+  // A failed layout isn't kept, so the next render tries again.
+  promise.catch(() => cache.delete(cacheKey));
   return promise;
 }
 
@@ -508,6 +510,10 @@ export function layoutSystem(key: string, parts: SystemPart[], wires: SystemWire
   if (cached) return cached;
   const promise = (async () => {
     const boxes = await Promise.all(parts.map((p) => box(p, 0)));
+    // A wire can name a part that isn't drawn (an object dropped from its stack between
+    // renders); ELK throws on an edge to a missing node, so skip those.
+    const drawn = new Set(parts.map((p) => p.id));
+    const shown = wires.filter((w) => drawn.has(w.source) && drawn.has(w.target));
     const graph: ElkNode = {
       id: "__system",
       layoutOptions: {
@@ -519,7 +525,7 @@ export function layoutSystem(key: string, parts: SystemPart[], wires: SystemWire
         "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
       },
       children: parts.map((p, i) => ({ id: `part:${p.id}`, width: boxes[i]!.width, height: boxes[i]!.height })),
-      edges: wires.map((w, i) => ({
+      edges: shown.map((w, i) => ({
         id: `w${i}`,
         sources: [`part:${w.source}`],
         targets: [`part:${w.target}`],
@@ -537,7 +543,7 @@ export function layoutSystem(key: string, parts: SystemPart[], wires: SystemWire
       frames.push(...placed.frames);
     }
     for (const edge of out.edges ?? []) {
-      const w = wires[Number(edge.id.slice(1))]!;
+      const w = shown[Number(edge.id.slice(1))]!;
       edges.push({
         id: edge.id,
         source: `part:${w.source}`,
@@ -554,6 +560,8 @@ export function layoutSystem(key: string, parts: SystemPart[], wires: SystemWire
     return { width: out.width ?? 0, height: out.height ?? 0, nodes, edges, frames };
   })();
   cache.set(cacheKey, promise);
+  // A failed layout isn't kept, so the next render tries again.
+  promise.catch(() => cache.delete(cacheKey));
   return promise;
 }
 
